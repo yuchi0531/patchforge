@@ -1,0 +1,70 @@
+# PatchForge — repository hygiene
+# SPEC §9: data/ is runtime state (SQLite, originals, builds, fdroid repo, keys)
+# and must never be committed.
+
+# --- data / secrets (backup these, do not commit them) -------------------
+data/*
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.keystore
+*.jks
+*.p12
+*.secret
+*.mpp
+*.apk
+*.apkm
+*.xapk
+*.apks
+.env
+.env.*
+!.env.example
+
+# --- backend -------------------------------------------------------------
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.pytest_report.json
+.python-version
+
+# --- external binaries ---------------------------------------------------
+bin/*
+!bin/.gitkeep
+
+# -- build / worker scratch ----------------------------------------------
+*~log.txt
+logs/
+*.log
+
+# --- frontend ------------------------------------------------------------
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- local tooling / agent state -----------------------------------------
+.slim/
+.claude/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,101 @@
+# PatchForge — Caddy 2 front door (LAN only, SPEC §3 / §10)
+#
+#   LAN clients ──/repo/*──────────────► FastAPI static handler (public, static)
+#              ──/  and /api/* ────────► FastAPI (NO AUTHENTICATION)
+#
+# This deployment is **LAN-only and unauthenticated** by product decision: the
+# app has no login, no session cookie and no CSRF token, and Caddy adds no
+# basic_auth either.  Keep port 8000 bound to 127.0.0.1 and never publish this
+# host outside the LAN.
+#
+# Two rules are non-negotiable for F-Droid clients:
+#   1. `/repo/*` must never answer with the SPA's index.html (signature check
+#      would fail), and HEAD / Range / ETag / Content-Length must pass through
+#      untouched.  There is deliberately no `try_files` and no rewrites here.
+#   2. TLS certificates come from Caddy's internal CA (`caddy trust` on the
+#      clients, or distribute the root CA from
+#      `~/.local/share/caddy/pki/authorities/local/root.crt`).
+
+{
+	# Keep the admin API on localhost only.
+	admin 127.0.0.1:2019
+
+	# Uncomment while iterating; production should use the internal CA.
+	# auto_https disable_redirects
+}
+
+# Reusable header hygiene for the management UI.
+(patchforge_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+}
+
+patchforge.lan {
+	tls internal
+	encode zstd gzip
+
+	# --- F-Droid repository: public, static, byte-exact -------------------
+	@repo path /repo /repo/*
+	handle @repo {
+		reverse_proxy 127.0.0.1:8000 {
+			# Stream large APKs instead of buffering them.
+			flush_interval -1
+			# Preserve conditional/range semantics for the client.
+			header_up X-Forwarded-Proto {scheme}
+			header_up Host {host}
+		}
+		# The app already sets ETag/Last-Modified/Cache-Control; never override.
+		header {
+			# Some clients (older F-Droid) dislike cookies on the repo tree.
+			-Set-Cookie
+		}
+	}
+
+	# --- API: open on the LAN (no authentication) ------------------------
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+		}
+		import patchforge_headers
+	}
+
+	# Local filesystem fallback: never serve data/ over HTTP.
+	handle /data/* {
+		respond "Not Found" 404
+	}
+
+	# --- Management UI (SPA): open on the LAN -------------------------------
+	handle {
+		reverse_proxy 127.0.0.1:8000 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+		}
+		import patchforge_headers
+	}
+
+	log {
+		output file /var/log/caddy/patchforge-access.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+		format json
+	}
+}
+
+# Plain-HTTP convenience host for LAN clients that cannot install the CA.
+# Only the repository is exposed; the management UI stays HTTPS-only.
+patchforge.lan:80 {
+	@repo path /repo /repo/*
+	handle @repo {
+		redir https://patchforge.lan{uri} 308
+	}
+	handle {
+		respond "PatchForge requires HTTPS" 403
+	}
+}

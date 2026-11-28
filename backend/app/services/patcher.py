@@ -1,0 +1,693 @@
+"""Morphe CLI invocation: ``options-create`` and ``patch`` (SPEC §2.3, §6).
+
+Hard rules enforced here (never overridable by callers):
+
+* ``-p`` is repeated once per bundle; patches are selected **only** through
+  ``--options-file``.  ``-e/--enable``, ``-d/--disable``, ``-O``, ``--exclusive``,
+  ``--ei``/``--di`` are rejected before the process is spawned, because CLI
+  flags override the options file (SPEC §6).
+* signing is always the fixed server keystore; ``--unsigned`` is rejected.
+* ``--continue-on-error -r result.json -o out.apk`` and
+  ``--temporary-files-path`` are always present.
+* ``MORPHE_DATA_DIR`` is exported so the CLI keeps its cache inside our data
+  directory instead of next to the jar (SPEC §6).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from .paths import Paths, resolve_cli_jar, resolve_java
+from .proc import ProcessResult, run_process
+
+# ``--keystore-<storepass>`` / ``--keystore-entry-<keypass>`` in SPEC §6 map to
+# the CLI's [[PASS]] flags.  They are kept configurable because the exact flag
+# spelling follows the CLI build, but callers must never drop them silently.
+KEYSTORE_STOREPASS_FLAG = os.environ.get("PATCHBAY_KEYSTORE_STOREPASS_FLAG", "--keystore-storepass")
+KEYSTORE_KEYPASS_FLAG = os.environ.get("PATCHBAY_KEYSTORE_KEYPASS_FLAG", "--keystore-entry-keypass")
+
+# Flags that would bypass the options file or the fixed signing key.
+FORBIDDEN_PATCH_FLAGS = frozenset(
+    {
+        "-e",
+        "--enable",
+        "-d",
+        "--disable",
+        "-O",
+        "--exclusive",
+        "--ei",
+        "--enable-index",
+        "--di",
+        "--disable-index",
+        "--unsigned",
+    }
+)
+
+
+DEFAULT_PATCH_TIMEOUT = 1800.0
+DEFAULT_OPTIONS_TIMEOUT = 300.0
+
+
+class PatchError(RuntimeError):
+    """Patching failed."""
+
+
+class ArgumentRuleError(PatchError):
+    """The generated argument vector violates SPEC §6."""
+
+
+@dataclass(frozen=True)
+class KeystoreConfig:
+    path: Path
+    storepass: str
+    alias: str
+    keypass: str
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        paths: Paths | None = None,
+        path: str | Path | None = None,
+        storepass: str | None = None,
+        alias: str | None = None,
+        keypass: str | None = None,
+    ) -> "KeystoreConfig":
+        resolved_path = path or os.environ.get("PATCHBAY_KEYSTORE_PATH")
+        if resolved_path is None and paths is not None:
+            candidate = paths.keys / "app.keystore"
+            resolved_path = str(candidate) if candidate.is_file() else None
+        if not resolved_path:
+            raise PatchError(
+                "signing keystore is not configured (set PATCHBAY_KEYSTORE_PATH or "
+                "place data/keys/app.keystore)"
+            )
+        keystore_path = Path(resolved_path).expanduser()
+        if not keystore_path.is_file():
+            raise PatchError(f"signing keystore not found: {keystore_path}")
+        store = storepass or os.environ.get("PATCHBAY_KEYSTORE_STOREPASS")
+        key = keypass or os.environ.get("PATCHBAY_KEYSTORE_KEYPASS") or store
+        alias_value = alias or os.environ.get("PATCHBAY_KEYSTORE_ALIAS") or "patchbay"
+        if not store:
+            raise PatchError("keystore store [[PASS]] is not configured (PATCHBAY_KEYSTORE_STOREPASS)")
+        if not key:
+            raise PatchError("keystore key [[PASS]] is not configured (PATCHBAY_KEYSTORE_KEYPASS)")
+        return cls(path=keystore_path, storepass=store, alias=alias_value, keypass=key)
+
+    @classmethod
+    def from_settings(cls, settings: object, *, paths: Paths | None = None) -> "KeystoreConfig":
+        """Build a config from ``app.core.config.Settings`` (used by the worker)."""
+        raw_path = getattr(settings, "keystore_path", None) if settings is not None else None
+        if not raw_path and paths is not None:
+            candidate = paths.keys / "app.keystore"
+            raw_path = candidate if candidate.is_file() else None
+        if not raw_path:
+            raise PatchError(
+                "signing keystore is not configured (settings.keystore_path / "
+                "data/keys/app.keystore)"
+            )
+        keystore_path = Path(raw_path).expanduser()
+        if not keystore_path.is_file():
+            raise PatchError(f"signing keystore not found: {keystore_path}")
+
+        def secret(name: str, env_name: str) -> str | None:
+            value = getattr(settings, name, None) if settings is not None else None
+            if value is None:
+                return os.environ.get(env_name)
+            getter = getattr(value, "get_secret_value", None)
+            if callable(getter):
+                value = getter()
+            text = str(value)
+            return text or os.environ.get(env_name)
+
+        store = secret("keystore_pass", "PATCHBAY_KEYSTORE_STOREPASS")
+        key = secret("key_pass", "PATCHBAY_KEYSTORE_KEYPASS") or store
+        alias_value = getattr(settings, "key_alias", None) or os.environ.get(
+            "PATCHBAY_KEYSTORE_ALIAS"
+        ) or "server"
+        if not store:
+            raise PatchError(
+                "keystore store password is not configured "
+                "(settings.keystore_pass / PATCHBAY_KEYSTORE_STOREPASS)"
+            )
+        if not key:
+            raise PatchError(
+                "keystore key password is not configured "
+                "(settings.key_pass / PATCHBAY_KEYSTORE_KEYPASS)"
+            )
+        return cls(path=keystore_path, storepass=store, alias=str(alias_value), keypass=key)
+
+
+# ---------------------------------------------------------------------------
+# Argument construction
+# ---------------------------------------------------------------------------
+def validate_patch_args(args: Sequence[str]) -> None:
+    """Reject forbidden flags (SPEC §6) before spawning the CLI."""
+    offending = [token for token in args if token in FORBIDDEN_PATCH_FLAGS]
+    if offending:
+        raise ArgumentRuleError(
+            "refusing to run patcher with flags that override the options file: "
+            + ", ".join(sorted(set(offending)))
+        )
+
+
+def _options_entries(mpp_paths: Sequence[str | Path]) -> list[str]:
+    entries: list[str] = []
+    for mpp in mpp_paths:
+        entries.extend(["--patches", str(mpp)])
+    return entries
+
+
+def build_patch_args(
+    *,
+    cli_jar: str | Path,
+    mpp_paths: Sequence[str | Path],
+    options_path: str | Path,
+    input_path: str | Path,
+    output_path: str | Path,
+    result_path: str | Path,
+    keystore: KeystoreConfig,
+    scratch_dir: str | Path | None = None,
+    force: bool = False,
+    java: str = "java",
+    jvm_args: Sequence[str] = (),
+) -> list[str]:
+    """Build the ``patch`` command exactly as SPEC §6 prescribes.
+
+    Multiple bundles are passed with one ``-p`` each; patch selection lives
+    solely in ``--options-file``.
+    """
+    if not mpp_paths:
+        raise ValueError("at least one patch bundle (-p) is required")
+    if not Path(options_path).is_file():
+        raise PatchError(f"options file not found: {options_path}")
+    if not Path(input_path).is_file():
+        raise PatchError(f"input APK not found: {input_path}")
+
+    args: list[str] = [java, *jvm_args, "-jar", str(cli_jar), "patch"]
+    for mpp in mpp_paths:
+        args.extend(["-p", str(mpp)])
+    args.extend(["--options-file", str(options_path)])
+    args.extend(
+        [
+            "--keystore",
+            str(keystore.path),
+            KEYSTORE_STOREPASS_FLAG,
+            keystore.storepass,
+            "--keystore-entry-alias",
+            keystore.alias,
+            KEYSTORE_KEYPASS_FLAG,
+            keystore.keypass,
+        ]
+    )
+    if scratch_dir is not None:
+        args.extend(["--temporary-files-path", str(scratch_dir)])
+    if force:
+        args.append("--force")
+    args.extend(
+        [
+            "--continue-on-error",
+            "-r",
+            str(result_path),
+            "-o",
+            str(output_path),
+            str(input_path),
+        ]
+    )
+    validate_patch_args(args)
+    return args
+
+
+def build_options_create_args(
+    *,
+    cli_jar: str | Path,
+    mpp_paths: Sequence[str | Path],
+    options_path: str | Path,
+    package_name: str,
+    java: str = "java",
+    jvm_args: Sequence[str] = (),
+) -> list[str]:
+    if not mpp_paths:
+        raise ValueError("options-create requires at least one --patches bundle")
+    args: list[str] = [java, *jvm_args, "-jar", str(cli_jar), "options-create"]
+    for mpp in mpp_paths:
+        args.append(f"--patches={mpp}")
+    args.extend(["-o", str(options_path), "-f", package_name])
+    return args
+
+
+# ---------------------------------------------------------------------------
+# Options file (bundle array) helpers
+# ---------------------------------------------------------------------------
+def load_options(path: str | Path) -> list[dict]:
+    """Load an ``options-create`` file; tolerate legacy single-object files."""
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        return [payload]
+    if not isinstance(payload, list):
+        raise PatchError(f"{path} is not a bundle array: {type(payload).__name__}")
+    return payload
+
+
+def save_options(path: str | Path, payload: Sequence[dict]) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(list(payload), indent=2, ensure_ascii=False) + "\n"
+    with tempfile.NamedTemporaryFile(
+        "w", dir=str(target.parent), delete=False, encoding="utf-8", prefix=".options-"
+    ) as handle:
+        handle.write(data)
+        tmp_name = handle.name
+    os.replace(tmp_name, target)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    return target
+
+
+def file_sha256(path: str | Path) -> str | None:
+    target = Path(path)
+    if not target.is_file():
+        return None
+    digest = hashlib.sha256()
+    with open(target, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+@dataclass
+class OptionsFile:
+    """Thin view over the bundle array; ``meta.source`` identifies the bundle."""
+
+    bundles: list[dict] = field(default_factory=list)
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> "OptionsFile":
+        return cls(bundles=load_options(path))
+
+    @property
+    def sources(self) -> list[str]:
+        return [str(bundle.get("meta", {}).get("source") or "") for bundle in self.bundles]
+
+    def patches_for(self, source: str | None = None) -> dict[str, dict]:
+        if source is None:
+            merged: dict[str, dict] = {}
+            for bundle in self.bundles:
+                merged.update(dict(bundle.get("patches") or {}))
+            return merged
+        for bundle in self.bundles:
+            if str(bundle.get("meta", {}).get("source") or "") == str(source):
+                return dict(bundle.get("patches") or {})
+        return {}
+
+    def enabled_patch_names(self, source: str | None = None) -> list[str]:
+        return [
+            name for name, entry in self.patches_for(source).items() if bool(entry.get("enabled"))
+        ]
+
+    def set_enabled(self, patch_name: str, enabled: bool, *, source: str | None = None) -> bool:
+        changed = False
+        for bundle in self.bundles:
+            if source is not None and str(bundle.get("meta", {}).get("source") or "") != str(source):
+                continue
+            entry = (bundle.get("patches") or {}).get(patch_name)
+            if entry is None:
+                continue
+            if bool(entry.get("enabled")) != bool(enabled):
+                entry["enabled"] = bool(enabled)
+                changed = True
+        return changed
+
+    def patch_count(self) -> int:
+        return sum(len(bundle.get("patches") or {}) for bundle in self.bundles)
+
+    def to_dict(self) -> list[dict]:
+        return self.bundles
+
+
+@dataclass(frozen=True)
+class OptionsMergeResult:
+    options_path: str
+    sources: list[str]
+    patch_count: int
+    before_sha256: str | None
+    after_sha256: str | None
+    created: bool
+    changed: bool
+    process: ProcessResult | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "options_path": self.options_path,
+            "sources": self.sources,
+            "patch_count": self.patch_count,
+            "before_sha256": self.before_sha256,
+            "after_sha256": self.after_sha256,
+            "created": self.created,
+            "changed": self.changed,
+        }
+
+
+async def merge_options(
+    *,
+    cli_jar: str | Path,
+    mpp_paths: Sequence[str | Path],
+    options_path: str | Path,
+    package_name: str,
+    java: str | None = None,
+    timeout: float = DEFAULT_OPTIONS_TIMEOUT,
+    env: Mapping[str, str] | None = None,
+    log_path: str | Path | None = None,
+    morphe_data_dir: str | Path | None = None,
+) -> OptionsMergeResult:
+    """Run ``options-create`` (idempotent merge, SPEC §2.6 / §5-3).
+
+    The CLI keeps ``enabled:false`` choices, drops removed patches and adds new
+    patches with their ``patches-list.json`` default, so re-running it is the
+    supported way to refresh a profile after a bundle update.
+    """
+    target = Path(options_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    before = file_sha256(target)
+    created = before is None
+
+    jar = Path(cli_jar)
+    if not jar.is_file():
+        raise FileNotFoundError(f"Morphe CLI jar not found: {jar}")
+    java_bin = resolve_java(java)
+    args = build_options_create_args(
+        cli_jar=jar,
+        mpp_paths=mpp_paths,
+        options_path=target,
+        package_name=package_name,
+        java=java_bin,
+    )
+    run_env = dict(env or {})
+    if morphe_data_dir is not None:
+        run_env.setdefault("MORPHE_DATA_DIR", str(morphe_data_dir))
+
+    process = await run_process(args, timeout=timeout, env=run_env, log_path=log_path)
+    if not process.ok:
+        raise PatchError(
+            "options-create failed "
+            f"(exit={process.returncode}, timeout={process.timed_out}): {process.tail(1500)}"
+        )
+    if not target.is_file():
+        raise PatchError(f"options-create did not write {target}: {process.tail(800)}")
+
+    options = OptionsFile.from_path(target)
+    if not options.bundles:
+        raise PatchError(f"options-create produced an empty bundle array: {target}")
+    after = file_sha256(target)
+    return OptionsMergeResult(
+        options_path=str(target),
+        sources=options.sources,
+        patch_count=options.patch_count(),
+        before_sha256=before,
+        after_sha256=after,
+        created=created,
+        changed=before != after,
+        process=process,
+    )
+
+
+# ---------------------------------------------------------------------------
+# result.json
+# ---------------------------------------------------------------------------
+_NAME_KEYS = ("name", "patchName", "patch")
+
+
+def _entry_name(entry: Any) -> str | None:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        for key in _NAME_KEYS:
+            if entry.get(key):
+                return str(entry[key])
+    return None
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass
+class PatchResult:
+    success: bool
+    applied: list[str] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    package_version: str | None = None
+    package_version_code: int | None = None
+    errors: list[str] = field(default_factory=list)
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def failure_count(self) -> int:
+        return len(self.failed) + len(self.errors)
+
+    def to_dict(self) -> dict:
+        return {
+            "success": self.success,
+            "applied": list(self.applied),
+            "failed": list(self.failed),
+            "skipped": list(self.skipped),
+            "package_version": self.package_version,
+            "package_version_code": self.package_version_code,
+            "errors": list(self.errors),
+        }
+
+
+def parse_result_json(payload: Any) -> PatchResult:
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError as exc:
+            raise PatchError(f"result.json is not JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise PatchError("result.json is not an object")
+
+    applied: list[str] = []
+    for key in ("appliedPatches", "applied_patches", "patches"):
+        for entry in payload.get(key) or []:
+            name = _entry_name(entry)
+            if name:
+                applied.append(name)
+
+    failed: list[str] = []
+    for key in ("failedPatches", "failed_patches"):
+        for entry in payload.get(key) or []:
+            name = _entry_name(entry)
+            if name:
+                failed.append(name)
+
+    skipped: list[str] = []
+    for entry in payload.get("skippedPatches") or payload.get("skipped_patches") or []:
+        name = _entry_name(entry)
+        if name:
+            skipped.append(name)
+
+    errors: list[str] = []
+    for key in ("errors", "error"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            errors.append(value.strip())
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    errors.append(item.strip())
+                elif isinstance(item, dict):
+                    text = item.get("message") or item.get("error")
+                    if text:
+                        errors.append(str(text))
+
+    success = payload.get("success")
+    if success is None:
+        success = not failed and not errors
+
+    return PatchResult(
+        success=bool(success),
+        applied=applied,
+        failed=failed,
+        skipped=skipped,
+        package_version=(
+            payload.get("packageVersion")
+            or payload.get("package_version")
+            or payload.get("versionName")
+        ),
+        package_version_code=_as_int(
+            payload.get("packageVersionCode")
+            or payload.get("package_version_code")
+            or payload.get("versionCode")
+        ),
+        errors=errors,
+        raw=payload,
+    )
+
+
+def load_result_json(path: str | Path) -> PatchResult:
+    target = Path(path)
+    if not target.is_file():
+        raise PatchError(f"result file not written: {target}")
+    return parse_result_json(target.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Patch execution
+# ---------------------------------------------------------------------------
+@dataclass
+class PatchRequest:
+    cli_jar: Path
+    mpp_paths: Sequence[Path]
+    options_path: Path
+    input_path: Path
+    output_path: Path
+    result_path: Path
+    keystore: KeystoreConfig
+    scratch_dir: Path | None = None
+    build_dir: Path | None = None
+    force: bool = False
+    java: str | None = None
+    jvm_args: Sequence[str] = ()
+    timeout: float = DEFAULT_PATCH_TIMEOUT
+    morphe_data_dir: Path | None = None
+    env: Mapping[str, str] | None = None
+    log_path: Path | None = None
+    on_pid: Callable[[int], None] | None = None
+
+
+@dataclass
+class PatchOutcome:
+    process: ProcessResult
+    result: PatchResult | None
+    output_path: Path
+    output_exists: bool
+    log_path: Path | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "process": self.process.to_dict(),
+            "result": self.result.to_dict() if self.result else None,
+            "output_path": str(self.output_path),
+            "output_exists": self.output_exists,
+        }
+
+
+class PatchRunner:
+    """One ``patch`` invocation with cancellable process group."""
+
+    def __init__(self, request: PatchRequest) -> None:
+        self.request = request
+        self._runner = None
+        self._process: ProcessResult | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self._runner.pid if self._runner else None
+
+    def cancel(self, sig: int = signal.SIGTERM) -> bool:
+        if self._runner is None:
+            return False
+        return self._runner.cancel(sig)
+
+    async def run(self) -> PatchOutcome:
+        from .proc import ProcessRunner  # local import keeps the public API small
+
+        request = self.request
+        output = Path(request.output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # A stale result.json from a previous attempt would mask a crash.
+        Path(request.result_path).unlink(missing_ok=True)
+        if request.scratch_dir is not None:
+            Path(request.scratch_dir).mkdir(parents=True, exist_ok=True)
+        run_env = dict(request.env or {})
+        if request.morphe_data_dir is not None:
+            run_env.setdefault("MORPHE_DATA_DIR", str(request.morphe_data_dir))
+        args = build_patch_args(
+            cli_jar=request.cli_jar,
+            mpp_paths=request.mpp_paths,
+            options_path=request.options_path,
+            input_path=request.input_path,
+            output_path=output,
+            result_path=request.result_path,
+            keystore=request.keystore,
+            scratch_dir=request.scratch_dir,
+            force=request.force,
+            java=resolve_java(request.java),
+            jvm_args=request.jvm_args,
+        )
+
+        self._runner = ProcessRunner(
+            timeout=request.timeout,
+            env=run_env,
+            log_path=request.log_path,
+            on_start=request.on_pid,
+        )
+        process = await self._runner.run(args)
+        self._process = process
+        try:
+            result = load_result_json(request.result_path)
+        except PatchError:
+            result = None
+        return PatchOutcome(
+            process=process,
+            result=result,
+            output_path=output,
+            output_exists=output.is_file() and output.stat().st_size > 0,
+            log_path=request.log_path,
+        )
+
+
+async def run_patch(request: PatchRequest) -> PatchOutcome:
+    return await PatchRunner(request).run()
+
+
+# ---------------------------------------------------------------------------
+# Miscellaneous
+# ---------------------------------------------------------------------------
+def summarize_options(options: OptionsFile) -> dict:
+    return {
+        "bundles": [
+            {
+                "source": bundle.get("meta", {}).get("source"),
+                "sha256": bundle.get("meta", {}).get("sha256"),
+                "patches": len(bundle.get("patches") or {}),
+                "enabled": sum(
+                    1
+                    for entry in (bundle.get("patches") or {}).values()
+                    if bool(entry.get("enabled"))
+                ),
+            }
+            for bundle in options.bundles
+        ],
+        "patch_count": options.patch_count(),
+    }
+
+
+def options_mtime_iso(path: str | Path) -> str | None:
+    target = Path(path)
+    if not target.is_file():
+        return None
+    return datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc).isoformat()
+
+
+
+def kill_group(pid: int, sig: int = signal.SIGTERM) -> bool:
+    """Alias for :func:`app.services.proc.kill_group` (API bridge candidate)."""
+    from .proc import kill_group as _kill_group
+
+    return _kill_group(pid, sig)
