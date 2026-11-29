@@ -2023,6 +2023,7 @@ def test_publish_success_cleans_backup_and_writes_metadata(tmp_path: Path, paths
     assert "Categories:\n- Internet" in metadata
     assert "UpdateCheckMode: Static" in metadata
     assert "AllowedAPKSigningKeys:\n- " + "cd" * 32 in metadata
+    assert "ArchivePolicy" not in yaml.safe_load(metadata)
     assert not list((paths.fdroid / "backup").glob("*.bak"))
 
 
@@ -3093,3 +3094,28 @@ def test_pipeline_runs_patch_resign_verify_in_order(
     with pytest.raises(worker_main.BuildFailure):
         run(executor._pipeline(session, build, app, profile, build_dir, build_dir / "log.txt"))
     assert order == ["patch", "resign"]
+
+
+def test_render_metadata_archive_policy_is_int_or_omitted():
+    parsed = yaml.safe_load(publisher.render_metadata(summary="Example"))
+    assert "ArchivePolicy" not in parsed
+
+    # Legacy callers passing the string "None" must not emit a broken key.
+    for legacy in ("None", "none", "", "null", None):
+        payload = yaml.safe_load(
+            publisher.render_metadata(summary="Example", archive_policy=legacy)
+        )
+        assert "ArchivePolicy" not in payload
+
+    for value in (0, 3, "3", " 0 "):
+        payload = yaml.safe_load(
+            publisher.render_metadata(summary="Example", archive_policy=value)
+        )
+        assert isinstance(payload["ArchivePolicy"], int)
+        assert not isinstance(payload["ArchivePolicy"], bool)
+        assert payload["ArchivePolicy"] == int(str(value).strip())
+
+    with pytest.raises(ValueError):
+        publisher.render_metadata(summary="Example", archive_policy="abc")
+    with pytest.raises(ValueError):
+        publisher.render_metadata(summary="Example", archive_policy=True)

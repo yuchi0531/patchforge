@@ -227,6 +227,25 @@ def normalize_allowed_key(value: str) -> str:
     return key
 
 
+def normalize_archive_policy(value: int | str | None) -> int | None:
+    """``ArchivePolicy`` must be an int; ``None`` means "omit the key"."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"ArchivePolicy must be an integer, found: bool")
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    if not text or text.lower() in {"none", "null"}:
+        return None
+    try:
+        return int(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"ArchivePolicy must be an integer, found: {value!r}"
+        ) from exc
+
+
 def render_metadata(
     *,
     categories: Sequence[str] = ("Internet",),
@@ -237,7 +256,7 @@ def render_metadata(
     source_code: str = "",
     allowed_signing_keys: Sequence[str] = (),
     current_version_code: int | None = None,
-    archive_policy: str = "None",
+    archive_policy: int | str | None = None,
     update_check_mode: str = "Static",
     extra: Mapping[str, Any] | None = None,
 ) -> str:
@@ -261,7 +280,9 @@ def render_metadata(
     if keys:
         payload["AllowedAPKSigningKeys"] = keys
     payload["UpdateCheckMode"] = update_check_mode
-    payload["ArchivePolicy"] = archive_policy
+    archive_policy_value = normalize_archive_policy(archive_policy)
+    if archive_policy_value is not None:
+        payload["ArchivePolicy"] = archive_policy_value
     if current_version_code is not None:
         payload["CurrentVersionCode"] = int(current_version_code)
     if extra:
@@ -280,7 +301,7 @@ def write_metadata_yml(
     source_code: str = "",
     allowed_signing_keys: Sequence[str] = (),
     current_version_code: int | None = None,
-    archive_policy: str = "None",
+    archive_policy: int | str | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> Path:
     """Write ``metadata/<output_package_id>.yml`` (SPEC §2.4)."""
@@ -670,6 +691,7 @@ class PublishRequest:
     description: str = ""
     website: str = ""
     source_code: str = ""
+    archive_policy: int | str | None = None
     repo_config_path: Path | None = None
     fdroid_dir: Path | None = None
     log_path: Path | None = None
@@ -749,7 +771,7 @@ async def publish_apk(
             source_code=request.source_code,
             allowed_signing_keys=[request.signer_sha256] if request.signer_sha256 else [],
             current_version_code=request.output_version_code,
-            archive_policy="None",
+            archive_policy=request.archive_policy,
         )
     except Exception:
         placement.restore()
