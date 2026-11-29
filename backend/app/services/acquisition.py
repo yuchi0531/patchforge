@@ -27,7 +27,10 @@ import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+
+import httpx
 
 from .paths import resolve_apksigner, resolve_justapk
 from .proc import ProcessResult, run_process
@@ -44,6 +47,9 @@ SPLIT_BUNDLE_CONTAINERS = frozenset({"apkm", "xapk", "apks"})
 
 SPLIT_BUNDLE_SOURCES = ("apkpure", "apk20", "apkcombo", "uptodown")
 """justapk sources with a track record of serving split bundles."""
+
+APKPURE_HISTORY_URL = "https://tapi.pureapk.com/v3/get_app_his_version"
+"""APKPure mobile API that lists the last ~20 versions with direct assets."""
 
 BASE_APK_CANDIDATES = (
     "base.apk",
@@ -609,6 +615,108 @@ class AcquisitionAdapter:
 
     name: str = "abstract"
 
+    def _select_history_asset(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        request: AcquisitionRequest,
+    ) -> tuple[Mapping[str, Any], dict] | None:
+        supported = [str(version) for version in (request.supported_versions or [])]
+        codes = {int(code) for code in (request.supported_version_codes or []) if code is not None}
+        wants_split = (request.required_input_type or "").strip().lower() in SPLIT_BUNDLE_CONTAINERS
+
+        def pick_asset(entry: Mapping[str, Any]) -> dict | None:
+            assets = [asset for asset in entry.get("assets") or [] if asset.get("url")]
+            if not assets:
+                return None
+            if wants_split:
+                for asset in assets:
+                    if asset.get("type") in {"XAPK", "APKM", "APKS"}:
+                        return asset
+            for asset in assets:
+                if asset.get("type") in {"APK", ""}:
+                    return asset
+            return assets[0]
+
+        for wanted in supported:
+            for entry in entries:
+                if not _version_matches(str(entry.get("version_name")), wanted):
+                    continue
+                asset = pick_asset(entry)
+                if asset is not None:
+                    return entry, asset
+        if codes:
+            for entry in sorted(
+                entries,
+                key=lambda item: int(item.get("version_code") or 0),
+                reverse=True,
+            ):
+                if int(entry.get("version_code") or 0) not in codes:
+                    continue
+                asset = pick_asset(entry)
+                if asset is not None:
+                    return entry, asset
+        return None
+
+    async def _download_history_asset(
+        self,
+        asset: Mapping[str, Any],
+        target: Path,
+        timeout: float,
+    ) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".part")
+        owned = self._client is None
+        http = self._client or httpx.AsyncClient(
+            timeout=max(10.0, timeout), follow_redirects=True
+        )
+        try:
+            async with http.stream("GET", str(asset["url"]), headers=_apkpure_headers()) as response:
+                response.raise_for_status()
+                with open(tmp, "wb") as handle:
+                    async for chunk in response.aiter_bytes(chunk_size=1 << 20):
+                        handle.write(chunk)
+            os.replace(tmp, target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        finally:
+            if owned:
+                await http.aclose()
+        return target
+
+    async def _acquire_from_history(
+        self,
+        request: AcquisitionRequest,
+        output_dir: Path,
+    ) -> AcquisitionResult | None:
+        entries = await fetch_apkpure_history(
+            request.package_name,
+            client=self._client,
+            timeout=min(self.history_timeout, max(10.0, request.timeout)),
+            url=self.history_url,
+        )
+        selection = self._select_history_asset(entries, request)
+        if selection is None:
+            return None
+        entry, asset = selection
+        version = str(entry.get("version_name") or "unknown")
+        suffix = _asset_suffix(asset)
+        target = output_dir / (
+            f"{_safe_filename_part(request.package_name)}-"
+            f"{_safe_filename_part(version)}-history{suffix}"
+        )
+        await self._download_history_asset(
+            asset, target, timeout=min(600.0, max(10.0, request.timeout))
+        )
+        return _finalize(
+            path=target,
+            source="apkpure-history",
+            request=request,
+            command=[str(asset["url"])],
+            stdout="",
+            expected_sha256=asset.get("sha256"),
+        )
+
     async def acquire(self, request: AcquisitionRequest) -> AcquisitionResult:  # pragma: no cover
         raise NotImplementedError
 
@@ -678,6 +786,161 @@ def build_justapk_download_args(
     return args
 
 
+def _apkpure_headers() -> dict[str, str]:
+    """Headers matching the APKPure Android app (reuse justapk's helper)."""
+    try:
+        from justapk.sources.apkpure import _make_headers
+
+        return _make_headers()
+    except Exception:  # pragma: no cover - justapk missing/reworked
+        return {
+            "User-Agent": "APKPure/3.20.6309 (Linux; Android 14)",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        }
+
+
+def _normalise_history_entry(item: Mapping[str, Any]) -> dict | None:
+    name = (
+        item.get("version_name")
+        or item.get("versionName")
+        or item.get("version")
+        or item.get("name")
+    )
+    if not name:
+        return None
+    try:
+        code = int(item.get("version_code") or item.get("versionCode") or 0)
+    except (TypeError, ValueError):
+        code = 0
+    raw_assets = item.get("assets")
+    if isinstance(raw_assets, dict):
+        raw_assets = [raw_assets]
+    if not isinstance(raw_assets, list):
+        raw_assets = []
+    single = item.get("asset")
+    if isinstance(single, Mapping):
+        raw_assets.append(single)
+    for key in ("downloads", "download", "files"):
+        value = item.get(key)
+        if isinstance(value, Mapping):
+            raw_assets.append(value)
+        elif isinstance(value, list):
+            raw_assets.extend(value)
+
+    assets: list[dict] = []
+    for asset in raw_assets:
+        if not isinstance(asset, Mapping):
+            continue
+        url = (
+            asset.get("url")
+            or asset.get("download_url")
+            or asset.get("downloadUrl")
+            or asset.get("link")
+        )
+        if not url:
+            continue
+        asset_type = str(
+            asset.get("type") or asset.get("type_name") or asset.get("format") or ""
+        ).strip().upper()
+        sha = (
+            asset.get("file_sha256")
+            or asset.get("sha256")
+            or asset.get("fileSha256")
+            or asset.get("md5")
+        )
+        assets.append(
+            {
+                "type": asset_type,
+                "url": str(url),
+                "sha256": normalize_fingerprint(sha) if sha else None,
+            }
+        )
+    return {
+        "version_name": str(name),
+        "version_code": code,
+        "assets": assets,
+    }
+
+
+def normalise_history_entries(payload: Any) -> list[dict]:
+    """Extract ``version_list`` entries from the APKPure history response."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return []
+    if not isinstance(payload, Mapping):
+        return []
+    raw = (
+        payload.get("version_list")
+        or payload.get("versionList")
+        or payload.get("versions")
+    )
+    if raw is None and isinstance(payload.get("data"), Mapping):
+        data = payload["data"]
+        raw = (
+            data.get("version_list")
+            or data.get("versionList")
+            or data.get("versions")
+        )
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict] = []
+    for item in raw:
+        if isinstance(item, Mapping):
+            normalized = _normalise_history_entry(item)
+            if normalized is not None:
+                entries.append(normalized)
+    return entries
+
+
+async def fetch_apkpure_history(
+    package_name: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    timeout: float = 30.0,
+    url: str = APKPURE_HISTORY_URL,
+) -> list[dict]:
+    """Query APKPure's last ~20 versions (direct XAPK/APK asset URLs)."""
+    if not package_name:
+        return []
+    owned = client is None
+    http = client or httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    try:
+        response = await http.get(
+            url,
+            params={"package_name": package_name},
+            headers=_apkpure_headers(),
+        )
+        response.raise_for_status()
+        return normalise_history_entries(response.json())
+    finally:
+        if owned:
+            await http.aclose()
+
+
+def _version_matches(entry_version: str, wanted: str) -> bool:
+    left = str(entry_version).strip()
+    right = str(wanted).strip()
+    if left == right:
+        return True
+    return left.lstrip("vV") == right.lstrip("vV")
+
+
+def _asset_suffix(asset: Mapping[str, Any]) -> str:
+    asset_type = str(asset.get("type") or "").strip().lower()
+    if asset_type in {"xapk", "apkm", "apks"}:
+        return f".{asset_type}"
+    suffix = Path(urlparse(str(asset.get("url") or "")).path).suffix.lower()
+    return suffix if suffix in CONTAINER_EXTENSIONS else ".apk"
+
+
+def _safe_filename_part(value: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z._-]+", "_", str(value)).strip("._")
+    return cleaned or "asset"
+
+
 @dataclass
 class _DownloadAttempt:
     artifact: Path
@@ -707,10 +970,16 @@ class JustApkAdapter(AcquisitionAdapter):
         binary: str | None = None,
         timeout: float = 3600.0,
         source_retry_order: Sequence[str] | None = None,
+        client: httpx.AsyncClient | None = None,
+        history_url: str | None = None,
+        history_timeout: float = 30.0,
     ) -> None:
         self.binary = binary or resolve_justapk()
         self.timeout = timeout
         self.source_retry_order = tuple(source_retry_order or SPLIT_BUNDLE_SOURCES)
+        self._client = client
+        self.history_url = history_url or APKPURE_HISTORY_URL
+        self.history_timeout = history_timeout
 
     async def _download_once(
         self,
@@ -755,6 +1024,19 @@ class JustApkAdapter(AcquisitionAdapter):
     async def acquire(self, request: AcquisitionRequest) -> AcquisitionResult:
         output_dir = Path(request.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
+
+        # A supported upstream version is usually not the newest one.  Ask
+        # APKPure's history API for the exact build before falling back to
+        # justapk (which only downloads the latest).  Any failure here must not
+        # block the normal path.
+        if request.supported_versions and not request.force_latest:
+            try:
+                history = await self._acquire_from_history(request, output_dir)
+            except Exception:  # noqa: BLE001 - best effort only
+                history = None
+            if history is not None:
+                return history
+
         required = (request.required_input_type or "").strip().lower()
         wants_split = required in SPLIT_BUNDLE_CONTAINERS
 

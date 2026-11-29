@@ -159,6 +159,33 @@ def call(candidates: Sequence[str], *args: Any, **kwargs: Any) -> ServiceCall:
     return ServiceCall(ok=False, error=last_error, target=first_target, tried=tried)
 
 
+async def async_call(candidates: Sequence[str], *args: Any, **kwargs: Any) -> ServiceCall:
+    """Like :func:`call`, but awaitable-safe from inside a running event loop."""
+    tried: list[str] = []
+    first_target: str | None = None
+    last_error: str | None = None
+    for dotted in candidates:
+        target = resolve(dotted)
+        tried.append(dotted)
+        if target is None:
+            continue
+        if first_target is None:
+            first_target = dotted
+        for call_args, call_kwargs in _attempts(target, args, kwargs):
+            try:
+                value = target(*call_args, **call_kwargs)
+                if inspect.isawaitable(value):
+                    value = await value
+            except TypeError as exc:
+                last_error = _format_error(exc)
+                continue
+            except Exception as exc:  # noqa: BLE001 - reported to the caller
+                logger.warning("service %s failed: %s", dotted, exc)
+                return ServiceCall(ok=False, error=_format_error(exc), target=dotted, tried=tried)
+            return ServiceCall(ok=True, value=value, target=dotted, tried=tried)
+    return ServiceCall(ok=False, error=last_error, target=first_target, tried=tried)
+
+
 def as_dict(value: Any) -> dict:
     """Normalise service results (dataclass / ``to_dict`` / mapping)."""
     if value is None:

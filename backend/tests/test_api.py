@@ -1769,3 +1769,130 @@ def test_ensure_profile_is_idempotent(auth_client):
     assert again.status_code == 200
     assert again.json()["id"] == manual.json()["id"]
     assert again.json()["name"] == "custom"
+
+
+# ---------------------------------------------------- source channel / branch
+def test_source_dev_channel_uses_dev_branch(auth_client):
+    github = auth_client.post(
+        "/api/sources",
+        json={"name": "piko-dev", "repo_url": "github.com/crimera/piko", "channel": "dev"},
+    )
+    assert github.status_code == 201, github.text
+    assert github.json()["channel"] == "dev"
+    assert github.json()["manifest_url"] == (
+        "https://raw.githubusercontent.com/crimera/piko/dev/patches-bundle.json"
+    )
+
+    gitlab = auth_client.post(
+        "/api/sources",
+        json={"name": "gitlab-dev", "kind": "gitlab", "repo_url": "gitlab.com/owner/repo", "channel": "dev"},
+    )
+    assert gitlab.status_code == 201
+    assert gitlab.json()["manifest_url"] == (
+        "https://gitlab.com/owner/repo/-/raw/dev/patches-bundle.json"
+    )
+
+    codeberg = auth_client.post(
+        "/api/sources",
+        json={"name": "codeberg-dev", "repo_url": "codeberg.org/owner/repo", "channel": "dev"},
+    )
+    assert codeberg.status_code == 201
+    assert codeberg.json()["manifest_url"] == (
+        "https://codeberg.org/owner/repo/raw/branch/dev/patches-bundle.json"
+    )
+
+    # Deep links and manifest-less input follow the requested channel too.
+    deep_link = auth_client.post(
+        "/api/sources",
+        json={
+            "name": "deep-dev",
+            "manifest_url": "https://patchforge.software/add-source?github=example/deep-repo",
+            "channel": "dev",
+        },
+    )
+    assert deep_link.status_code == 201
+    assert deep_link.json()["manifest_url"].endswith("/example/deep-repo/dev/patches-bundle.json")
+
+
+def test_patch_channel_switches_manifest_branch(auth_client):
+    created = auth_client.post(
+        "/api/sources",
+        json={"name": "channel-switch", "repo_url": "github.com/crimera/piko"},
+    ).json()
+    source_id = created["id"]
+    assert created["manifest_url"].endswith("/main/patches-bundle.json")
+    assert created["channel"] == "stable"
+
+    with session_scope() as session:
+        row = session.get(PatchSource, source_id)
+        row.last_version = "3.11.1"
+        session.add(row)
+
+    switched = auth_client.patch(f"/api/sources/{source_id}", json={"channel": "dev"})
+    assert switched.status_code == 200
+    body = switched.json()
+    assert body["channel"] == "dev"
+    assert body["manifest_url"] == (
+        "https://raw.githubusercontent.com/crimera/piko/dev/patches-bundle.json"
+    )
+    assert body["last_version"] is None
+
+    with session_scope() as session:
+        row = session.get(PatchSource, source_id)
+        row.last_version = "3.12.0-dev.7"
+        session.add(row)
+
+    back = auth_client.patch(f"/api/sources/{source_id}", json={"channel": "stable"})
+    assert back.status_code == 200
+    assert back.json()["channel"] == "stable"
+    assert back.json()["manifest_url"].endswith("/main/patches-bundle.json")
+    assert back.json()["last_version"] is None
+
+    # An explicitly pinned manifest URL is never rewritten, but the version cache
+    # is still cleared so the next refresh re-reads the new channel.
+    with session_scope() as session:
+        row = session.get(PatchSource, source_id)
+        row.last_version = "3.11.1"
+        session.add(row)
+    pinned = auth_client.patch(
+        f"/api/sources/{source_id}",
+        json={"channel": "dev", "manifest_url": "https://example.org/custom/patches-bundle.json"},
+    )
+    assert pinned.status_code == 200
+    assert pinned.json()["manifest_url"] == "https://example.org/custom/patches-bundle.json"
+    assert pinned.json()["last_version"] is None
+
+
+# ------------------------------------------------- startup keystore generation
+def test_startup_ensures_app_keystore(monkeypatch):
+    calls: list[object] = []
+
+    async def ensure_app_keystore(settings):
+        calls.append(settings)
+        return {"created": True, "path": "data/keys/app.keystore"}
+
+    def resolve(dotted):
+        if dotted == "app.services.patcher.ensure_app_keystore":
+            return ensure_app_keystore
+        return None
+
+    monkeypatch.setattr(bridge, "resolve", resolve)
+    with TestClient(app) as startup_client:
+        assert startup_client.get("/api/health").status_code == 200
+    assert len(calls) == 1
+    assert calls[0] is get_settings()
+
+
+def test_startup_keystore_failure_does_not_block_startup(monkeypatch):
+    def broken_ensure_app_keystore(settings):
+        raise RuntimeError("keytool is not installed")
+
+    def resolve(dotted):
+        if dotted == "app.services.patcher.ensure_app_keystore":
+            return broken_ensure_app_keystore
+        return None
+
+    monkeypatch.setattr(bridge, "resolve", resolve)
+    with TestClient(app) as startup_client:
+        assert startup_client.get("/api/health").status_code == 200
+        assert startup_client.get("/api/settings").status_code == 200

@@ -23,7 +23,7 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from sqlmodel import Session, create_engine, select
 
-from app.models.tables import App, Build, PatchSource, Profile, Setting
+from app.models.tables import App, Build, PatchCatalog, PatchSource, Profile, Setting
 
 from . import sources as sources_service
 from .paths import Paths, core_settings, default_paths, env_from_settings, paths_from_settings
@@ -306,6 +306,7 @@ class ScanReport:
     builds_queued: list[int] = field(default_factory=list)
     skipped: list[dict] = field(default_factory=list)
     errors: list[dict] = field(default_factory=list)
+    warnings: list[dict] = field(default_factory=list)
     supported_versions_updated: list[int] = field(default_factory=list)
 
     def skip(self, *, app_id: int | None, profile_id: int | None, reason: str) -> None:
@@ -313,6 +314,9 @@ class ScanReport:
 
     def error(self, *, app_id: int | None, profile_id: int | None, message: str) -> None:
         self.errors.append({"app_id": app_id, "profile_id": profile_id, "message": message})
+
+    def warn(self, *, app_id: int | None, profile_id: int | None, message: str) -> None:
+        self.warnings.append({"app_id": app_id, "profile_id": profile_id, "message": message})
 
     def to_dict(self) -> dict:
         return {
@@ -324,12 +328,55 @@ class ScanReport:
             "builds_queued": list(self.builds_queued),
             "skipped": list(self.skipped),
             "errors": list(self.errors),
+            "warnings": list(self.warnings),
             "supported_versions_updated": list(self.supported_versions_updated),
         }
 
 
 RefreshFn = Callable[..., Awaitable[Any]]
 VersionLister = Callable[..., Sequence[sources_service.SupportedVersion]]
+
+
+def _parse_version_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [str(item).strip() for item in parsed if str(item).strip()]
+    return [part.strip() for part in re.split(r"[,\n]", text) if part.strip()]
+
+
+def catalog_versions(
+    session: Session,
+    app: App,
+    bundles: Sequence[sources_service.EnabledBundles],
+) -> list[sources_service.SupportedVersion]:
+    """Fallback supported-version resolution from the imported catalogue.
+
+    Used when the CLI (``list-versions``) is unavailable or fails, so the
+    scheduler never leaves ``app.supported_versions_json`` empty.
+    """
+    bundle_ids = [int(bundle.bundle.id or 0) for bundle in bundles if bundle.bundle.id]
+    if not bundle_ids:
+        return []
+    rows = session.exec(
+        select(PatchCatalog).where(PatchCatalog.bundle_id.in_(bundle_ids))  # type: ignore[attr-defined]
+    ).all()
+    versions: dict[str, sources_service.SupportedVersion] = {}
+    for row in rows:
+        package_name = str(getattr(row, "package_name", "") or "")
+        if package_name not in {"", "*", app.package_name}:
+            continue
+        for version in _parse_version_list(getattr(row, "compatible_versions", None)):
+            versions.setdefault(version, sources_service.SupportedVersion(version_name=version))
+    return list(versions.values())
 
 
 async def scan_once(
@@ -431,6 +478,8 @@ async def scan_once(
 
             # 2. supported versions (per app, cached on the app row)
             cached_names = sources_service.supported_version_names(app)
+            versions: list[sources_service.SupportedVersion] = []
+            resolution_error: Exception | None = None
             try:
                 if version_lister is not None:
                     versions = list(version_lister(app, bundles))
@@ -443,13 +492,33 @@ async def scan_once(
                         env=env,
                         now=started,
                     )
-            except Exception as exc:  # noqa: BLE001
-                report.error(
-                    app_id=app_id,
-                    profile_id=profile_id,
-                    message=f"list-versions failed: {exc}",
-                )
-                continue
+                if not versions:
+                    raise SchedulerError("list-versions returned no supported versions")
+            except Exception as exc:  # noqa: BLE001 - fall back to the catalogue
+                resolution_error = exc
+                versions = catalog_versions(session, app, bundles)
+                if comparisons := [version.version_name for version in versions]:
+                    sources_service.store_supported_versions(app, versions, resolved_at=started)
+                    session.add(app)
+                    session.commit()
+                    report.warn(
+                        app_id=app_id,
+                        profile_id=profile_id,
+                        message=(
+                            "supported versions resolved from patch_catalog after CLI failure: "
+                            f"{exc}"
+                        ),
+                    )
+                else:
+                    report.error(
+                        app_id=app_id,
+                        profile_id=profile_id,
+                        message=(
+                            "supported versions could not be resolved from CLI or catalogue: "
+                            f"{exc}"
+                        ),
+                    )
+                    continue
             version_names = [version.version_name for version in versions]
             if version_names != cached_names:
                 report.supported_versions_updated.append(app_id)

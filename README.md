@@ -143,6 +143,8 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 - `data/keys/*.keystore`, 生成した `options.json`: `0600`
   （`app.core.security.write_private_file`）。
 - `data/fdroid/config.yml`: `0600`、webroot 外。パスワードは `{env: VAR}` 参照。
+- 起動時（`lifespan`）に `app.services.patcher.ensure_app_keystore` を best-effort 呼び出し、
+  `data/keys/app.keystore` を初回自動生成します（`keytool` 不在・services 未接続ならログのみで API は起動継続）。
 - `GET /api/repo/status` は `config_private`（0600 判定）を返す。
 
 ## 7. データモデル（SPEC §4 の 10 テーブル）
@@ -168,7 +170,7 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | Method | Path | 備考 |
 |---|---|---|
 | GET/POST | `/api/sources` | URL 正規化（`github.com/o/r` → raw manifest） |
-| GET/PATCH/DELETE | `/api/sources/{id}` | |
+| GET/PATCH/DELETE | `/api/sources/{id}` | `channel` 変更時は manifest_url を `main` ↔ `dev` に自動追従し `last_version` をクリア（明示 manifest_url は保持） |
 | POST | `/api/sources/{id}/refresh` | サービス未実装時は 200 `{service_available:false}` |
 | GET/POST | `/api/apps` | パッケージ重複は 409。`display_name` / `supported_versions` / `required_input_type` はカタログから自動補完（明示指定が優先）。**登録時に既定プロファイル（`Default`, `auto_apply=true`）と `options.json` を自動作成**し、`default_profile_id` を返す |
 | POST | `/api/apps/{id}/ensure-profile` | 既定プロファイルが無ければ作成し、あればそのまま返す（冪等。既存DBのアプリ用） |

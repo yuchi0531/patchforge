@@ -2583,3 +2583,285 @@ def test_refresh_source_prefers_cli_catalog_over_names_only_json(
     assert row.package_name == "com.newx.app"
     assert row.default_enabled is False
     assert json.loads(row.options_json)[0]["key"] == "hide-ads"
+
+
+def test_scan_once_resolves_supported_versions_from_catalog(
+    session: Session, paths: Paths
+):
+    app, profile, source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    bundle = session.exec(select(PatchBundle)).all()[-1]
+    app.supported_versions_json = "[]"
+    session.add(app)
+    session.add(
+        PatchCatalog(
+            bundle_id=int(bundle.id or 0),
+            package_name=app.package_name,
+            patch_name="Hide ads",
+            default_enabled=True,
+            options_json="[]",
+            compatible_versions=json.dumps(["1.0.0", "1.1.0"]),
+        )
+    )
+    session.commit()
+
+    report = run(
+        scheduler.scan_once(
+            session,
+            paths=paths,
+            refresh_sources=False,
+            cli_jar=paths.data / "missing-cli.jar",
+        )
+    )
+    assert len(report.builds_queued) == 1
+    assert report.supported_versions_updated == [int(app.id or 0)]
+    assert report.warnings  # CLI failed, catalogue fallback used
+    session.expire_all()
+    stored = session.get(App, app.id)
+    assert sources.supported_version_names(stored) == ["1.0.0", "1.1.0"]
+
+    # The queued build is published, then the catalogue gains a version: the
+    # change must trigger a new scheduled build.
+    build = session.get(Build, report.builds_queued[0])
+    build.status = "published"
+    build.finished_at = datetime.now(timezone.utc)
+    session.add(build)
+    session.add(
+        PatchCatalog(
+            bundle_id=int(bundle.id or 0),
+            package_name="*",
+            patch_name="Universal tweak",
+            default_enabled=True,
+            options_json="[]",
+            compatible_versions=json.dumps(["1.0.0", "1.1.0", "1.2.0"]),
+        )
+    )
+    session.commit()
+
+    report2 = run(
+        scheduler.scan_once(
+            session,
+            paths=paths,
+            refresh_sources=False,
+            cli_jar=paths.data / "missing-cli.jar",
+        )
+    )
+    assert len(report2.builds_queued) == 1
+    assert int(app.id or 0) in report2.supported_versions_updated
+    session.expire_all()
+    stored = session.get(App, app.id)
+    assert sources.supported_version_names(stored) == ["1.0.0", "1.1.0", "1.2.0"]
+
+
+def test_justapk_adapter_prefers_apkpure_history_version(tmp_path: Path, monkeypatch):
+    target = make_xapk(
+        tmp_path / "ytmusic-9.47.51.xapk",
+        package="com.google.android.apps.youtube.music",
+        version_code=947510000,
+        version_name="9.47.51",
+    )
+    sha = acquisition.sha256_file(target)
+    asset_url = "https://cdn.example.test/ytmusic-9.47.51.xapk"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/get_app_his_version"):
+            return httpx.Response(
+                200,
+                json={
+                    "version_list": [
+                        {
+                            "version_name": "9.47.52",
+                            "version_code": 947520000,
+                            "asset": {
+                                "type": "APK",
+                                "url": "https://cdn.example.test/ytmusic-9.47.52.apk",
+                                "file_sha256": "0" * 64,
+                            },
+                        },
+                        {
+                            "version_name": "9.47.51",
+                            "version_code": 947510000,
+                            "asset": {
+                                "type": "XAPK",
+                                "url": asset_url,
+                                "file_sha256": sha,
+                            },
+                        },
+                    ]
+                },
+            )
+        if str(request.url) == asset_url:
+            return httpx.Response(200, content=target.read_bytes())
+        return httpx.Response(404)
+
+    calls: list[list[str]] = []
+
+    async def fake_justapk(cmd, **kwargs):
+        calls.append(list(cmd))
+        raise AssertionError("justapk must not run when the history API matched")
+
+    monkeypatch.setattr(acquisition, "run_process", fake_justapk)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = acquisition.JustApkAdapter(binary="justapk", client=client)
+    request = acquisition.AcquisitionRequest(
+        package_name="com.google.android.apps.youtube.music",
+        output_dir=tmp_path / "originals",
+        supported_versions=["9.47.51"],
+        required_input_type="xapk",
+        force_latest=False,
+    )
+    result = run(adapter.acquire(request))
+    run(client.aclose())
+    assert result.source == "apkpure-history"
+    assert result.identity.version_name == "9.47.51"
+    assert result.container == "xapk"
+    assert calls == []
+
+
+def test_justapk_adapter_falls_back_when_history_has_no_match(tmp_path: Path, monkeypatch):
+    bundle = make_xapk(
+        tmp_path / "latest.xapk",
+        package="com.example.app",
+        version_code=1,
+        version_name="1.0.0",
+    )
+
+    async def no_history(package_name, **kwargs):
+        return [
+            {
+                "version_name": "2.0.0",
+                "version_code": 2,
+                "assets": [
+                    {"type": "APK", "url": "https://cdn.example.test/2.0.0.apk", "sha256": None}
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(acquisition, "fetch_apkpure_history", no_history)
+    calls: list[list[str]] = []
+
+    async def fake_justapk(cmd, **kwargs):
+        calls.append(list(cmd))
+        return fake_result(
+            list(cmd),
+            stdout=json.dumps(
+                {
+                    "path": str(bundle),
+                    "sha256": acquisition.sha256_file(bundle),
+                    "source": "apkpure",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(acquisition, "run_process", fake_justapk)
+    adapter = acquisition.JustApkAdapter(binary="justapk")
+    request = acquisition.AcquisitionRequest(
+        package_name="com.example.app",
+        output_dir=tmp_path / "originals",
+        supported_versions=["1.0.0"],
+    )
+    result = run(adapter.acquire(request))
+    assert result.source.startswith("justapk:")
+    assert result.container == "xapk"
+    assert calls and "--no-convert" in calls[0]
+
+
+def _clear_keystore_env(monkeypatch):
+    for name in (
+        "PATCHBAY_KEYSTORE_PATH",
+        "PATCHFORGE_KEYSTORE_PATH",
+        "PATCHBAY_KEYSTORE_STOREPASS",
+        "PATCHFORGE_KEYSTORE_STOREPASS",
+        "MORPHE_KEYSTORE_STORE_PASSWORD",
+        "PATCHBAY_KEYSTORE_PASS",
+        "PATCHBAY_KEYSTORE_KEYPASS",
+        "PATCHFORGE_KEYSTORE_KEYPASS",
+        "MORPHE_KEYSTORE_KEY_PASSWORD",
+        "PATCHBAY_KEY_PASS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_ensure_app_keystore_generates_and_reuses(tmp_path: Path, monkeypatch):
+    target = tmp_path / "data" / "keys" / "app.keystore"
+    _clear_keystore_env(monkeypatch)
+    monkeypatch.setattr(patcher, "_settings_keystore_pass", lambda: None)
+    calls: list[list[str]] = []
+
+    def fake_keytool(cmd, **kwargs):
+        calls.append(list(cmd))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"pkcs12")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(patcher.subprocess, "run", fake_keytool)
+    config = patcher.ensure_app_keystore(target)
+    pass_path = target.with_name(target.name + ".pass")
+    assert target.is_file() and target.stat().st_size > 0
+    assert pass_path.is_file()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(pass_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+    assert pass_path.read_text(encoding="utf-8").strip() == config.storepass
+    assert config.keypass == config.storepass
+    cmd = calls[0]
+    assert "-genkeypair" in cmd
+    assert cmd[cmd.index("-storetype") + 1] == "PKCS12"
+    assert cmd[cmd.index("-alias") + 1] == "patchforge"
+    assert cmd[cmd.index("-storepass") + 1] == config.storepass
+    assert cmd[cmd.index("-keypass") + 1] == config.storepass
+    assert cmd[cmd.index("-dname") + 1] == patcher.DEFAULT_APP_KEYSTORE_DNAME
+
+    # Second call reuses the existing key and persisted password (no keytool).
+    config2 = patcher.ensure_app_keystore(target)
+    assert config2.storepass == config.storepass
+    assert len(calls) == 1
+
+
+def test_ensure_app_keystore_accepts_settings_object(tmp_path: Path, monkeypatch):
+    target = tmp_path / "settings" / "keys" / "app.keystore"
+    _clear_keystore_env(monkeypatch)
+    calls: list[list[str]] = []
+
+    def fake_keytool(cmd, **kwargs):
+        calls.append(list(cmd))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"pkcs12")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(patcher.subprocess, "run", fake_keytool)
+    settings = SimpleNamespace(
+        keystore_path=target,
+        data_dir=tmp_path / "settings",
+        keystore_alias="custom-alias",
+        keystore_pass="settings-secret",
+        keystore_dname="CN=Custom, OU=Lab",
+    )
+    config = patcher.ensure_app_keystore(settings)
+    assert config.alias == "custom-alias"
+    assert config.storepass == "settings-secret"
+    assert config.keypass == "settings-secret"
+    cmd = calls[0]
+    assert cmd[cmd.index("-alias") + 1] == "custom-alias"
+    assert cmd[cmd.index("-dname") + 1] == "CN=Custom, OU=Lab"
+    assert cmd[cmd.index("-storepass") + 1] == "settings-secret"
+    # Password came from Settings, so no .pass file is generated.
+    assert not (target.with_name(target.name + ".pass")).exists()
+
+
+def test_keystore_config_reads_pass_file_when_password_unset(tmp_path: Path, monkeypatch):
+    target = tmp_path / "keys" / "app.keystore"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"pkcs12")
+    pass_file = target.with_name(target.name + ".pass")
+    pass_file.write_text("file-secret\n", encoding="utf-8")
+    _clear_keystore_env(monkeypatch)
+    settings = SimpleNamespace(
+        keystore_path=str(target),
+        keystore_pass=None,
+        key_pass=None,
+        key_alias="server",
+        keystore_alias=None,
+    )
+    config = patcher.KeystoreConfig.from_settings(settings)
+    assert config.storepass == "file-secret"
+    assert config.keypass == "file-secret"

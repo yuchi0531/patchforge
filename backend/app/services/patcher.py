@@ -17,20 +17,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+import secrets
 import signal
+import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .paths import Paths, resolve_cli_jar, resolve_java
+from .paths import Paths, core_settings, paths_from_settings, resolve_cli_jar, resolve_java
 from .proc import ProcessResult, run_process
 
+logger = logging.getLogger("patchforge.patcher")
+
 # ``--keystore-<storepass>`` / ``--keystore-entry-<keypass>`` in SPEC §6 map to
-# the CLI's [[PASS]] flags.  They are kept configurable because the exact flag
+# the CLI's password flags.  They are kept configurable because the exact flag
 # spelling follows the CLI build, but callers must never drop them silently.
 def _env_first(*names: str) -> str | None:
     for name in names:
@@ -77,6 +83,227 @@ class ArgumentRuleError(PatchError):
     """The generated argument vector violates SPEC §6."""
 
 
+APP_KEYSTORE_PASS_SUFFIX = ".pass"
+DEFAULT_APP_KEYSTORE_DNAME = "CN=PatchForge, OU=LAN, O=PatchForge"
+
+
+def app_keystore_pass_path(keystore_path: str | Path) -> Path:
+    target = Path(keystore_path)
+    return target.with_name(target.name + APP_KEYSTORE_PASS_SUFFIX)
+
+
+def _read_keystore_pass_file(path: Path) -> str | None:
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return value or None
+
+
+def _write_keystore_pass_file(path: Path, value: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    path.write_text(value + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _settings_keystore_pass() -> str | None:
+    settings = core_settings()
+    value = getattr(settings, "keystore_pass", None) if settings is not None else None
+    if value is None:
+        return None
+    getter = getattr(value, "get_secret_value", None)
+    if callable(getter):
+        value = getter()
+    text = str(value).strip()
+    return text or None
+
+
+def _keytool_bin() -> str | None:
+    import shutil
+
+    settings = core_settings()
+    candidates = [
+        _env_first("PATCHBAY_KEYTOOL_BIN", "PATCHFORGE_KEYTOOL_BIN"),
+        getattr(settings, "keytool_bin", None) if settings is not None else None,
+        "keytool",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if os.path.sep in str(candidate) or str(candidate).startswith("."):
+            if Path(str(candidate)).is_file():
+                return str(Path(str(candidate)).resolve())
+            continue
+        found = shutil.which(str(candidate))
+        if found:
+            return found
+        sibling = Path(sys.executable).resolve().parent / str(candidate)
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    return None
+
+
+def _secret_from_settings(settings: object | None, names: Sequence[str]) -> str | None:
+    if settings is None:
+        return None
+    for name in names:
+        value = getattr(settings, name, None)
+        if value is None:
+            continue
+        getter = getattr(value, "get_secret_value", None)
+        if callable(getter):
+            value = getter()
+        text = str(value).strip()
+        if text:
+            return text
+    return None
+
+
+def ensure_app_keystore(
+    keystore_path: str | Path | object,
+    *,
+    alias: str = "patchforge",
+    storepass: str | None = None,
+    keypass: str | None = None,
+    dname: str = DEFAULT_APP_KEYSTORE_DNAME,
+) -> "KeystoreConfig":
+    """Create the fixed signing keystore on first use (SPEC §2.1/§6).
+
+    ``keystore_path`` may be a path *or* an ``app.core.config.Settings``-like
+    object (``keystore_path`` / ``keystore_alias``|``key_alias`` /
+    ``keystore_pass`` / ``key_dname``), so ``app/main.py`` can call
+    ``ensure_app_keystore(settings)`` directly.
+
+    Password resolution order: explicit argument -> environment -> passed
+    Settings -> global Settings -> ``<keystore>.pass`` -> newly generated and
+    persisted.  PKCS12 keystores cannot hold a key password different from the
+    store password, so ``keypass`` is always normalised to ``storepass``.
+    """
+    settings_obj: object | None = None
+    if isinstance(keystore_path, (str, os.PathLike)):
+        target = Path(keystore_path).expanduser()
+    else:
+        settings_obj = keystore_path
+        raw_path = getattr(settings_obj, "keystore_path", None)
+        if not raw_path:
+            data_dir = getattr(settings_obj, "data_dir", None)
+            if data_dir:
+                raw_path = Path(data_dir) / "keys" / "app.keystore"
+        if not raw_path:
+            raise PatchError(
+                "cannot determine the app keystore path from the provided settings"
+            )
+        target = Path(raw_path).expanduser()
+        configured_alias = getattr(settings_obj, "keystore_alias", None) or getattr(
+            settings_obj, "key_alias", None
+        )
+        if alias == "patchforge" and configured_alias:
+            alias = str(configured_alias)
+        configured_dname = getattr(settings_obj, "keystore_dname", None) or getattr(
+            settings_obj, "key_dname", None
+        )
+        if dname == DEFAULT_APP_KEYSTORE_DNAME and configured_dname:
+            dname = str(configured_dname)
+
+    pass_path = app_keystore_pass_path(target)
+    exists = target.is_file() and target.stat().st_size > 0
+    settings_store = _secret_from_settings(
+        settings_obj, ("keystore_pass", "keystore_storepass")
+    )
+
+    store = (
+        storepass
+        or _env_first(
+            "PATCHBAY_KEYSTORE_STOREPASS",
+            "PATCHFORGE_KEYSTORE_STOREPASS",
+            "MORPHE_KEYSTORE_STORE_PASSWORD",
+            "PATCHBAY_KEYSTORE_PASS",
+        )
+        or settings_store
+        or _settings_keystore_pass()
+        or _read_keystore_pass_file(pass_path)
+    )
+    if not store:
+        if exists:
+            raise PatchError(
+                f"existing signing keystore has no password source: {target} "
+                f"(set PATCHBAY_KEYSTORE_STOREPASS or restore {pass_path})"
+            )
+        store = secrets.token_urlsafe(24)
+        try:
+            _write_keystore_pass_file(pass_path, store)
+        except OSError as exc:
+            raise PatchError(
+                f"cannot persist the generated keystore password to {pass_path}: {exc}"
+            ) from exc
+    if keypass and keypass != store:
+        logger.warning(
+            "PKCS12 app keystore requires keypass == keystorepass; ignoring a differing key password"
+        )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target.parent, 0o700)
+    except OSError:
+        pass
+
+    if not exists:
+        keytool = _keytool_bin()
+        if not keytool:
+            raise PatchError(
+                "keytool not found; a JDK is required to create "
+                f"{target} on first start"
+            )
+        cmd = [
+            keytool,
+            "-genkeypair",
+            "-keystore",
+            str(target),
+            "-storetype",
+            "PKCS12",
+            "-alias",
+            str(alias),
+            "-keyalg",
+            "RSA",
+            "-keysize",
+            "2048",
+            "-validity",
+            "10000",
+            "-storepass",
+            store,
+            "-keypass",
+            store,
+            "-dname",
+            str(dname),
+        ]
+        try:
+            completed = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=120
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PatchError(f"keytool could not create {target}: {exc}") from exc
+        if completed.returncode != 0:
+            raise PatchError(
+                "keytool failed to create the app keystore: "
+                + ((completed.stderr or completed.stdout or "").strip()[:1500])
+            )
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+
+    if not target.is_file() or target.stat().st_size == 0:
+        raise PatchError(f"signing keystore was not created: {target}")
+    return KeystoreConfig(path=target, storepass=store, alias=str(alias), keypass=store)
+
+
 @dataclass(frozen=True)
 class KeystoreConfig:
     path: Path
@@ -115,7 +342,7 @@ class KeystoreConfig:
             "PATCHFORGE_KEYSTORE_STOREPASS",
             "MORPHE_KEYSTORE_STORE_PASSWORD",
             "PATCHBAY_KEYSTORE_PASS",
-        )
+        ) or _read_keystore_pass_file(app_keystore_pass_path(keystore_path))
         key = keypass or _env_first(
             "PATCHBAY_KEYSTORE_KEYPASS",
             "PATCHFORGE_KEYSTORE_KEYPASS",
@@ -127,10 +354,13 @@ class KeystoreConfig:
             or _env_first("PATCHBAY_KEYSTORE_ALIAS", "PATCHFORGE_KEYSTORE_ALIAS")
             or "patchforge"
         )
+        if key and store and key != store:
+            logger.warning(
+                "PKCS12 app keystore requires keypass == keystorepass; ignoring a differing key password"
+            )
+            key = store
         if not store:
-            raise PatchError("keystore store [[PASS]] is not configured (PATCHBAY_KEYSTORE_STOREPASS)")
-        if not key:
-            raise PatchError("keystore key [[PASS]] is not configured (PATCHBAY_KEYSTORE_KEYPASS)")
+            raise PatchError("keystore store password is not configured (PATCHBAY_KEYSTORE_STOREPASS)")
         return cls(path=keystore_path, storepass=store, alias=alias_value, keypass=key)
 
     @classmethod
@@ -164,10 +394,20 @@ class KeystoreConfig:
             )
 
         store = secret("keystore_pass", "PATCHBAY_KEYSTORE_STOREPASS")
+        if not store:
+            store = _read_keystore_pass_file(app_keystore_pass_path(keystore_path))
         key = secret("key_pass", "PATCHBAY_KEYSTORE_KEYPASS") or store
-        alias_value = getattr(settings, "key_alias", None) or _env_first(
-            "PATCHBAY_KEYSTORE_ALIAS", "PATCHFORGE_KEYSTORE_ALIAS"
-        ) or "server"
+        if key and store and key != store:
+            logger.warning(
+                "PKCS12 app keystore requires keypass == keystorepass; ignoring a differing key password"
+            )
+            key = store
+        alias_value = (
+            getattr(settings, "keystore_alias", None)
+            or getattr(settings, "key_alias", None)
+            or _env_first("PATCHBAY_KEYSTORE_ALIAS", "PATCHFORGE_KEYSTORE_ALIAS")
+            or "server"
+        )
         if not store:
             raise PatchError(
                 "keystore store password is not configured "

@@ -22,6 +22,7 @@ from app import __version__
 from app.api import api_router, static_router
 from app.core.config import Settings, get_settings
 from app.core.db import init_db
+from app.core.bridge import async_call
 from app.core.security import SecurityHeadersMiddleware
 from app.models.schemas import HealthResponse
 
@@ -84,10 +85,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings.ensure_dirs()
     init_db()
 
+    async def _ensure_app_keystore(_settings: Settings) -> None:
+        """Best-effort first-run keystore generation (services layer owns the logic).
+
+        Startup must never fail because ``keytool`` is missing or the services
+        layer is not connected yet: log and continue.
+        """
+        result = await async_call(
+            [
+                "app.services.patcher.ensure_app_keystore",
+                "app.services.patcher.ensure_keystore",
+                "app.services.keystore.ensure_app_keystore",
+            ],
+            _settings,
+        )
+        if result.ok:
+            logger.info("app signing keystore ensured (%s)", result.target)
+        elif result.available:
+            logger.warning("app keystore generation failed: %s", result.error)
+        else:
+            logger.info("app keystore helper unavailable; skipping startup generation")
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         settings.ensure_dirs()
         init_db()
+        try:
+            await _ensure_app_keystore(settings)
+        except Exception:  # noqa: BLE001 - never block startup
+            logger.warning("app keystore startup hook failed", exc_info=True)
         logger.info("%s %s ready (data=%s)", settings.app_name, settings.app_version, settings.data_dir)
         yield
 

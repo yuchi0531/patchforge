@@ -38,13 +38,24 @@ GIT_HOSTS = {
 ADD_SOURCE_HOSTS = {"patchforge.software", "morphe.software"}
 
 
-def default_manifest_url(kind: str, owner: str, repo: str) -> str | None:
+def branch_for_channel(channel: str | None) -> str:
+    """``dev`` channel tracks the repository's ``dev`` branch, everything else ``main``."""
+    return "dev" if (channel or "").strip().lower() == "dev" else "main"
+
+
+def default_manifest_url(
+    kind: str,
+    owner: str,
+    repo: str,
+    channel: str = "stable",
+) -> str | None:
+    branch = branch_for_channel(channel)
     if kind == "github":
-        return f"https://raw.githubusercontent.com/{owner}/{repo}/main/patches-bundle.json"
+        return f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/patches-bundle.json"
     if kind == "gitlab":
-        return f"https://gitlab.com/{owner}/{repo}/-/raw/main/patches-bundle.json"
+        return f"https://gitlab.com/{owner}/{repo}/-/raw/{branch}/patches-bundle.json"
     if kind == "codeberg":
-        return f"https://codeberg.org/{owner}/{repo}/raw/branch/main/patches-bundle.json"
+        return f"https://codeberg.org/{owner}/{repo}/raw/branch/{branch}/patches-bundle.json"
     return None
 
 
@@ -68,7 +79,10 @@ def split_repo_url(url: str) -> tuple[str, str, str] | None:
     return host, owner, repo
 
 
-def derive_manifest(url: str) -> tuple[str, str | None, str | None]:
+def derive_manifest(
+    url: str,
+    channel: str = "stable",
+) -> tuple[str, str | None, str | None]:
     """Return ``(kind, repo_url, manifest_url)`` for a user supplied URL."""
     parsed = urlparse(url if "://" in url else "https://" + url)
     host = (parsed.netloc or "").lower()
@@ -86,7 +100,7 @@ def derive_manifest(url: str) -> tuple[str, str | None, str | None]:
                     owner, repo = owner_repo.split("/")[:2]
                     kind = GIT_HOSTS[f"{key}.com"] if key != "codeberg" else "codeberg"
                     repo_url = f"https://{kind}.com/{owner}/{repo}" if kind != "codeberg" else f"https://codeberg.org/{owner}/{repo}"
-                    return kind, repo_url, default_manifest_url(key, owner, repo)
+                    return kind, repo_url, default_manifest_url(key, owner, repo, channel)
 
     if host in GIT_HOSTS:
         parsed_repo = split_repo_url(url)
@@ -94,7 +108,7 @@ def derive_manifest(url: str) -> tuple[str, str | None, str | None]:
             git_host, owner, repo = parsed_repo
             kind = GIT_HOSTS[git_host]
             repo_url = f"https://{git_host}/{owner}/{repo}"
-            return kind, repo_url, default_manifest_url(kind, owner, repo)
+            return kind, repo_url, default_manifest_url(kind, owner, repo, channel)
 
     if parsed.path.endswith("patches-bundle.json") or parsed.path.endswith(".json"):
         return "manifest", None, url if parsed.scheme else "https://" + url
@@ -116,9 +130,11 @@ def normalize_create(payload: PatchSourceCreate) -> dict:
             host, owner, repo = derived
             kind = GIT_HOSTS[host]
             repo_url = f"https://{host}/{owner}/{repo}"
-            manifest_url = manifest_url or default_manifest_url(kind, owner, repo)
+            manifest_url = manifest_url or default_manifest_url(kind, owner, repo, payload.channel)
     elif manifest_url:
-        derived_kind, derived_repo, derived_manifest = derive_manifest(manifest_url)
+        derived_kind, derived_repo, derived_manifest = derive_manifest(
+            manifest_url, payload.channel
+        )
         kind = derived_kind
         repo_url = derived_repo
         manifest_url = derived_manifest or manifest_url
@@ -190,8 +206,24 @@ def update_source(
 ) -> PatchSourceRead:
     row = _find_source(session, source_id)
     data = payload.model_dump(exclude_unset=True)
+
+    channel_changed = "channel" in data and data["channel"] != row.channel
+    explicit_manifest = bool(data.get("manifest_url"))
+
     for key, value in data.items():
         setattr(row, key, value)
+
+    if channel_changed:
+        # Follow the channel's branch unless the caller pinned a manifest URL.
+        if not explicit_manifest and row.repo_url:
+            derived = split_repo_url(row.repo_url)
+            if derived is not None:
+                host, owner, repo = derived
+                row.kind = GIT_HOSTS[host]
+                row.manifest_url = default_manifest_url(row.kind, owner, repo, row.channel)
+        # Force the next refresh to download the new channel's bundle.
+        row.last_version = None
+
     session.add(row)
     session.commit()
     session.refresh(row)

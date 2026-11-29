@@ -212,11 +212,12 @@ export function SourcesPage() {
   async function changeChannel(source: PatchSource, channel: string) {
     setBusyId(source.id)
     try {
-      await api.sources.update(source.id, { channel })
+      const updated = await api.sources.update(source.id, { channel })
       setSources((current) =>
-        current.map((item) => (item.id === source.id ? { ...item, channel } : item)),
+        current.map((item) => (item.id === source.id ? { ...item, ...updated } : item)),
       )
-      toast.success("チャネルを更新しました")
+      toast.success(`チャネルを ${channel} に変更しました。バンドルとカタログを再取得します...`)
+      await refresh(updated)
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "チャネルを更新できませんでした")
     } finally {

@@ -55,7 +55,7 @@
 | 署名 | 既定は共有keystore `morphe-data/morphe.keystore`（初回自動生成、PKCS12、既定 alias と各パスワードは `Morphe` → **サーバーでは必ず上書き**）。`--keystore`, `--keystore-<storepass>`, `--keystore-entry-alias`, `--keystore-entry-<keypass>`, `--signer`, `--unsigned`。piko は署名スプーフィング系パッチを含むため `--unsigned` は使わず固定keystoreで署名。`MORPHE_DATA_DIR` でキャッシュ先を変更可。 |
 | 実行環境 | **JRE 21以上**必須。ローカル確認: Python 3.13.5 / Java 21.0.13 / Node 24.22.3 / Docker 無し。 |
 | ライセンス注意 | 生成物・UI・repo名に "Morphe" の名称/ロゴを使わない（GPLv3 §7c/7e）。本サーバーは独自名称にする。 |
-| ソース登録形式 | 有効な remote URL: `github.com/owner/repo`, `gitlab.com/owner/repo`, `.../patches-bundle.json`, `https://morphe.software/add-source?github=owner/repo[&name=...&app=...]`。Codeberg と直接 `.json` も GUI で可。Manager はソースを順序付き優先度で扱い、複数ソース同一アプリは選択UIを出す（TLS/署名鍵は TOFU ピン留め、鍵変更は拒否）。CLI は `-p` の繰り返しで同等を実現する。 |
+| ソース登録形式 | 有効な remote URL: `github.com/owner/repo`, `gitlab.com/owner/repo`, `.../patches-bundle.json`, `https://morphe.software/add-source?github=owner/repo[&name=...&app=...]`。**`channel=dev` のソースは `dev` ブランチ（`.../dev/patches-bundle.json`）を参照**し、channel を切り替えた際は `manifest_url` も自動で `main` ↔ `dev` に追従、`last_version` はクリアされる（明示指定した `manifest_url` は上書きしない）。Codeberg と直接 `.json` も GUI で可。Manager はソースを順序付き優先度で扱い、複数ソース同一アプリは選択UIを出す（TLS/署名鍵は TOFU ピン留め、鍵変更は拒否）。CLI は `-p` の繰り返しで同等を実現する。 |
 
 ### 2.2 元APKの入手手段（重要: 「最新版」は罠）
 
@@ -453,6 +453,7 @@ morphe-server/
 
 - **LAN限定 + TLS・認証なし**: Caddy で `patchforge.lan { tls internal ... }`。管理UI（`/` と `/api/*`）も F-Droid クライアントが使う `/repo/*` も**認証なし**で公開する（LAN 内専用の割り切り）。内部CAルートはクライアント端末に配布（`caddy trust` はコンテナ内だけ）。APIポートは `127.0.0.1:8000` のみ公開し、`--proxy-headers --forwarded-allow-ips=<Caddy IP>`。**LAN 外へは公開しない**。
 - **認証機能は持たない**: ログイン・cookie セッション（`SessionMiddleware`）・Argon2id パスワード管理・レート制限・CSRF（`X-Requested-With`）は実装しない。認証エンドポイント（ログイン/ログアウト/me）は持たない。信頼境界はネットワークそのもので、`/api/*` を操作できるのは LAN 内の利用者全員とみなす。鍵ファイル（`data/keys/` 0700、keystore/`config.yml` 0600）の保護は維持する。
+- **署名鍵の自動生成**: API 起動時（`lifespan`）に `app.services.patcher.ensure_app_keystore` を `bridge` 経由で best-effort 呼び出し、`data/keys/app.keystore` が無ければ生成する（`keytool` 不在・サービス未接続時はログのみで起動継続）。
 - **署名鍵**: `data/keys/` を 0600 / 実行ユーザー所有。`data/fdroid/config.yml` も 0600 で webroot外。Compose secrets で `/run/secrets/*` にマウントし `pydantic-settings(secrets_dir="/run/secrets")` + `SecretStr` で読む。WebUIには指紋と設定済みフラグだけ返す。**鍵を失うと更新installが不可能になるため、暗号化してバックアップ**。
 - **信頼境界**: 外部から取得したAPKは必ず package/versionCode/証明書SHA-256 を検証してからパッチに渡す（§2.2）。APKPure/APKMirrorは改ざんリスクがある前提。
 - **出力のブランド**: "Morphe" 名称/ロゴを使わない（§2.1）。アプリ名は `<AppName> (Piko)` / `<AppName> (Community)` 等。

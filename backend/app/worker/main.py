@@ -361,6 +361,23 @@ def _link_or_copy(source: Path, destination: Path) -> Path:
     return destination
 
 
+def app_keystore_target(paths: Paths, settings_obj: Any | None = None):
+    """Settings object when its data dir matches, otherwise an explicit path."""
+    explicit = os.environ.get("PATCHBAY_KEYSTORE_PATH") or os.environ.get(
+        "PATCHFORGE_KEYSTORE_PATH"
+    )
+    if explicit:
+        return Path(explicit).expanduser()
+    if settings_obj is not None:
+        try:
+            configured_data = Path(getattr(settings_obj, "data_dir", paths.data)).resolve()
+            if configured_data == paths.data.resolve():
+                return settings_obj
+        except Exception:  # noqa: BLE001 - fall back to the explicit path
+            pass
+    return paths.keys / "app.keystore"
+
+
 class BuildExecutor:
     """Runs one build through the SPEC §5 pipeline."""
 
@@ -1046,15 +1063,13 @@ class BuildExecutor:
         set_build_status(session, build, "patching", step="patch", message="patching")
         app_settings = self.app_settings
         try:
-            if app_settings is not None:
-                keystore = patcher.KeystoreConfig.from_settings(app_settings, paths=self.paths)
-            else:
-                keystore = patcher.KeystoreConfig.from_env(paths=self.paths)
+            # Generate the fixed signing key on first use so a fresh install can
+            # patch immediately (SPEC §2.1/§6).
+            keystore = patcher.ensure_app_keystore(
+                app_keystore_target(self.paths, app_settings)
+            )
         except patcher.PatchError as exc:
-            try:
-                keystore = patcher.KeystoreConfig.from_env(paths=self.paths)
-            except patcher.PatchError:
-                raise BuildFailure("patch", str(exc)) from exc
+            raise BuildFailure("patch", str(exc)) from exc
         try:
             cli_jar = self.cli_jar
         except Exception as exc:  # noqa: BLE001 - missing jar is a build failure
@@ -1561,6 +1576,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         else paths_from_settings(None)
     )
     paths.ensure()
+
+    # First start: create data/keys/app.keystore (+ .pass) so a build does not
+    # fail with "signing keystore not found".  A missing keytool only warns.
+    try:
+        app_settings = None
+        try:
+            from app.core.config import get_settings
+
+            app_settings = get_settings()
+        except Exception:  # noqa: BLE001 - standalone worker mode
+            app_settings = None
+        keystore = patcher.ensure_app_keystore(app_keystore_target(paths, app_settings))
+        logger.info("app signing keystore ready: %s", keystore.path)
+    except Exception:  # noqa: BLE001 - never block startup on keystore bootstrap
+        logger.warning(
+            "automatic app keystore creation failed; the first patch will retry",
+            exc_info=True,
+        )
 
     engine = try_import_core_engine() or create_engine_for(data_dir=paths.data)
     _create_all(engine)
