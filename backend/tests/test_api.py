@@ -1896,3 +1896,91 @@ def test_startup_keystore_failure_does_not_block_startup(monkeypatch):
     with TestClient(app) as startup_client:
         assert startup_client.get("/api/health").status_code == 200
         assert startup_client.get("/api/settings").status_code == 200
+
+
+# ---------------------------------------------------- repo fingerprint fallback
+def test_repo_status_derives_fingerprint_from_keystore(monkeypatch, auth_client):
+    from pydantic import SecretStr
+
+    from app.core.bridge import ServiceCall
+    from app.core.setting_keys import REPO_FINGERPRINT
+    from app.core.settings_store import get_setting as read_setting
+
+    keystore = SETTINGS.repo_keystore_path
+    keystore.parent.mkdir(parents=True, exist_ok=True)
+    keystore.write_bytes(b"pkcs12-placeholder")
+    monkeypatch.setattr(SETTINGS, "repo_keystore_pass", SecretStr("store-secret"))
+
+    digest = ":".join(["AB"] * 32)
+    captured: dict = {}
+
+    def fake_call(candidates, *args, **kwargs):
+        captured.update(kwargs)
+        return ServiceCall(
+            ok=True,
+            value=f"SHA256: {digest}",
+            target="app.services.publisher.keytool_fingerprint",
+        )
+
+    monkeypatch.setattr("app.api.repo.call", fake_call)
+    response = auth_client.get("/api/repo/status")
+    assert response.status_code == 200
+    body = response.json()
+    expected = "ab" * 32
+    assert body["fingerprint"] == expected
+    assert body["signing_key_fingerprint"] == expected
+    assert captured["keystore_path"] == str(keystore)
+    assert captured["storepass"] == "store-secret"
+    assert captured["alias"] == SETTINGS.repo_key_alias
+    with session_scope() as session:
+        assert read_setting(session, REPO_FINGERPRINT) == expected
+
+
+def test_repo_status_keystore_fingerprint_failure_is_soft(monkeypatch, auth_client):
+    from pydantic import SecretStr
+
+    from app.core.bridge import ServiceCall
+
+    keystore = SETTINGS.repo_keystore_path
+    keystore.parent.mkdir(parents=True, exist_ok=True)
+    keystore.write_bytes(b"pkcs12-placeholder")
+    monkeypatch.setattr(SETTINGS, "repo_keystore_pass", SecretStr("store-secret"))
+    monkeypatch.setattr(
+        "app.api.repo.call",
+        lambda candidates, *args, **kwargs: ServiceCall(
+            ok=False,
+            error="FileNotFoundError: keytool",
+            target="app.services.publisher.keytool_fingerprint",
+        ),
+    )
+    response = auth_client.get("/api/repo/status")
+    assert response.status_code == 200
+    assert response.json()["fingerprint"] is None
+    assert response.json()["signing_key_fingerprint"] is None
+
+
+def test_repo_status_keystore_details_follow_config_yml(monkeypatch, auth_client):
+    from app.core.bridge import ServiceCall
+
+    fdroid_dir = SETTINGS.fdroid_dir
+    fdroid_dir.mkdir(parents=True, exist_ok=True)
+    (fdroid_dir / "config.yml").write_text(
+        "keystore: repo-keystore.p12\n"
+        "repo_keyalias: custom\n"
+        "keystorepass: '{env: PATCHBAY_REPO_KEYSTOREPASS}'\n",
+        encoding="utf-8",
+    )
+    (fdroid_dir / "repo-keystore.p12").write_bytes(b"pkcs12-placeholder")
+    monkeypatch.setenv("PATCHBAY_REPO_KEYSTOREPASS", "env-secret")
+    captured: dict = {}
+
+    def fake_call(candidates, *args, **kwargs):
+        captured.update(kwargs)
+        return ServiceCall(ok=True, value="AB" * 32, target="app.services.publisher.keytool_fingerprint")
+
+    monkeypatch.setattr("app.api.repo.call", fake_call)
+    body = auth_client.get("/api/repo/status").json()
+    assert body["fingerprint"] == ("ab" * 32)
+    assert captured["keystore_path"] == str(fdroid_dir / "repo-keystore.p12")
+    assert captured["alias"] == "custom"
+    assert captured["storepass"] == "env-secret"

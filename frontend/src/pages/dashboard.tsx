@@ -60,7 +60,6 @@ export function DashboardPage() {
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null)
   const [repo, setRepo] = useState<RepoStatus | null>(null)
   const [apps, setApps] = useState<AppItem[]>([])
-  const [sourceCount, setSourceCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -75,7 +74,6 @@ export function DashboardPage() {
       api.scheduler.status(),
       api.repo.status(),
       api.apps.list(),
-      api.sources.list(),
     ])
     if (results[0].status === "fulfilled") setBuilds(results[0].value)
     if (results[1].status === "fulfilled") {
@@ -91,7 +89,6 @@ export function DashboardPage() {
     if (results[3].status === "fulfilled") setScheduler(results[3].value)
     if (results[4].status === "fulfilled") setRepo(results[4].value)
     if (results[5].status === "fulfilled") setApps(results[5].value)
-    if (results[6].status === "fulfilled") setSourceCount(results[6].value.length)
 
     const failures = results.filter((result) => result.status === "rejected")
     if (failures.length === results.length) {
@@ -156,13 +153,6 @@ export function DashboardPage() {
       : repoBase
     : ""
   const localhostWarning = isLocalhostUrl(repoBase)
-  const setupSteps = [
-    { label: "1. ソースを追加", detail: "GitHub / manifest URL を登録", done: sourceCount > 0, to: "/sources" },
-    { label: "2. アプリを選ぶ", detail: "カタログからワンクリック登録", done: apps.length > 0, to: "/apps" },
-    { label: "3. パッチ調整 & ビルド", detail: "ON/OFF を調整して実行", done: builds.length > 0, to: "/patches" },
-    { label: "4. F-Droid で QR スキャン", detail: "配布 URL をクライアントに追加", done: Boolean(fingerprint && repo?.initialized), to: "/repository" },
-  ]
-  const setupComplete = setupSteps.every((step) => step.done)
 
   return (
     <div className="space-y-6">
@@ -188,45 +178,6 @@ export function DashboardPage() {
         <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
           {error}
         </div>
-      ) : null}
-
-      {!loading && !setupComplete ? (
-        <Card className="border-primary/15 bg-primary/[0.03]">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <SparklesIcon className="size-4 text-primary" />
-              PatchForge セットアップ
-            </CardTitle>
-            <CardDescription>上から順に進めると、パッチ済み APK を F-Droid で配布できます。</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-              {setupSteps.map((step) => (
-                <Link
-                  key={step.label}
-                  to={step.to}
-                  className={`rounded-xl border px-3 py-3 transition-colors hover:bg-muted/40 ${
-                    step.done
-                      ? "border-emerald-500/25 bg-emerald-500/5"
-                      : "border-border bg-background"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium">{step.label}</span>
-                    {
-                      step.done ? (
-                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">完了</span>
-                      ) : (
-                        <span className="text-[11px] text-muted-foreground">未完了</span>
-                      )
-                    }
-                  </div>
-                  <p className="mt-1 text-[11px] leading-5 text-muted-foreground">{step.detail}</p>
-                </Link>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
       ) : null}
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">

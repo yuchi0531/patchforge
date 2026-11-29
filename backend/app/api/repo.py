@@ -7,8 +7,13 @@ one-shot ``fdroid update`` through the services layer.
 from __future__ import annotations
 
 import json
+import logging
+import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+
+import yaml
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
@@ -27,6 +32,7 @@ from app.core.settings_store import get_setting, set_setting
 from app.models.schemas import RepoStatus, RepoUpdateAccepted
 
 router = APIRouter(prefix="/api/repo", tags=["repo"])
+logger = logging.getLogger("patchforge.repo")
 
 INDEX_FILES = (
     "index-v2.json",
@@ -54,6 +60,89 @@ def _fingerprint_from_index(repo_dir: Path) -> str | None:
     if not raw:
         return None
     return str(raw).replace(":", "").replace(" ", "").lower()
+
+
+ENV_REF = re.compile(r"^\{env:\s*([A-Za-z_][A-Za-z0-9_]*)\}$")
+HEX_RUN = re.compile(r"[0-9a-fA-F]{32,}")
+
+
+def _resolve_env_ref(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().strip("'\"")
+    match = ENV_REF.match(text)
+    if match:
+        return os.environ.get(match.group(1))
+    return text
+
+
+def _repo_keystore_details(settings) -> tuple[Path, str, str | None]:  # noqa: ANN001
+    """keystore path / alias / store passphrase, preferring ``fdroid/config.yml``."""
+    keystore_path = settings.repo_keystore_path
+    alias = settings.repo_key_alias
+    storepass = (
+        settings.repo_keystore_pass.get_secret_value()
+        if settings.repo_keystore_pass is not None
+        else None
+    )
+
+    config_path = settings.fdroid_config_path
+    if config_path.is_file():
+        try:
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError, yaml.YAMLError):
+            config = {}
+        if isinstance(config, dict):
+            configured_keystore = config.get("keystore")
+            if isinstance(configured_keystore, str) and configured_keystore.strip():
+                candidate = Path(configured_keystore)
+                keystore_path = (
+                    candidate if candidate.is_absolute() else settings.fdroid_dir / candidate
+                )
+            if config.get("repo_keyalias"):
+                alias = str(config["repo_keyalias"])
+            if not storepass:
+                storepass = _resolve_env_ref(config.get("keystorepass"))
+    return keystore_path, alias, storepass
+
+
+def _normalize_fingerprint(value: object) -> str | None:
+    if isinstance(value, dict):
+        value = value.get("fingerprint") or value.get("sha256")
+    if not isinstance(value, str):
+        return None
+    cleaned = re.sub(r"SHA-?256", "", value, flags=re.IGNORECASE)
+    cleaned = cleaned.replace(":", "")
+    candidates = HEX_RUN.findall(cleaned)
+    if not candidates:
+        return None
+    longest = max(candidates, key=len)
+    return longest.lower() if len(longest) >= 32 else None
+
+
+def _fingerprint_from_keystore(session, settings) -> str | None:  # noqa: ANN001
+    """Derive the repo signing certificate SHA-256 with keytool (best effort)."""
+    keystore_path, alias, storepass = _repo_keystore_details(settings)
+    if not keystore_path.is_file() or not storepass:
+        return None
+    result = call(
+        ["app.services.publisher.keytool_fingerprint"],
+        keystore_path=str(keystore_path),
+        storepass=storepass,
+        alias=alias,
+    )
+    if not result.ok:
+        if result.available:
+            logger.warning("repo keystore fingerprint failed: %s", result.error)
+        return None
+    fingerprint = _normalize_fingerprint(result.value)
+    if fingerprint:
+        from app.core.setting_keys import REPO_FINGERPRINT as _KEY
+        from app.core.settings_store import set_setting as _set
+
+        _set(session, _KEY, fingerprint)
+        session.commit()
+    return fingerprint
 
 
 def _index_mtime(repo_dir: Path) -> datetime | None:
@@ -122,6 +211,9 @@ def repo_status(session: SessionDep, settings: SettingsDep) -> RepoStatus:
         apk_count = int(service_payload.get("apk_count", apk_count))
         config_present = bool(service_payload.get("config_yml", config_present))
         fingerprint = fingerprint or service_payload.get("fingerprint")
+
+    if not fingerprint and keystore_present:
+        fingerprint = _fingerprint_from_keystore(session, settings)
 
     return RepoStatus(
         initialized=bool(config_present and keystore_present and repo_dir.is_dir()),

@@ -129,7 +129,7 @@ caddy run --config Caddyfile
 | `MORPHE_CLI_JAR` / `PATCHBAY_MORPHE_CLI_JAR` | `bin/morphe.jar` 等 | Morphe CLI jar |
 | `PATCHBAY_FDROID_BIN` | `fdroid` | fdroidserver 実行ファイル |
 | `PATCHBAY_APKSIGNER` | PATH / SDK 自動探索 | `fdroid update` に必須 |
-| `PATCHBAY_REPO_KEYSTOREPASS` / `PATCHBAY_REPO_KEYPASS` | なし | `data/fdroid/config.yml` の `{env: ...}` 参照（repo index 署名鍵） |
+| `PATCHBAY_REPO_KEYSTOREPASS`（別名 `PATCHFORGE_REPO_KEYSTOREPASS`） / `PATCHBAY_REPO_KEYPASS` | なし | `data/fdroid/config.yml` の `{env: ...}` 参照（repo index 署名鍵）。status の keytool 指紋算出にも使用 |
 | `PATCHBAY_REPO_URL` | `https://patchforge.lan/repo` | クライアント登録 URL |
 | `PATCHBAY_WORKER_*` | ワーカー既定 | ワーカーのポーリング等（services/worker 担当） |
 
@@ -235,7 +235,8 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 https://patchforge.lan/repo?fingerprint=<64HEX>
 ```
 
-`fingerprint` は `GET /api/repo/status` か `fdroid update` の出力から取得。
+`fingerprint` は `GET /api/repo/status` か `fdroid update` の出力から取得。未キャッシュ時は repo keystore から
+`keytool` で証明書 SHA-256 を算出してキャッシュし、そのまま `?fingerprint=` 付き登録 URL を生成できます。
 
 > patch 後・verify 前に固定keystoreで `apksigner sign`（v1+v2+v3）を実行する（`RESIGNING`）。
 > Morphe CLI 2.4.0 は v2 のみ署名するため、`minSdkVersion < 24` の APK で `Missing META-INF/MANIFEST.MF` を避けるための再署名。

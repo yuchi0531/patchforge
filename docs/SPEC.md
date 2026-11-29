@@ -165,7 +165,7 @@ java -jar APKEditor.jar m -i splits/ -o merged.apk
 | 生成物 | `index-v1.json` + 署名済み `index-v1.jar`, `index-v2.json`, `entry.json`, `entry.jar`, `diff/<ts>.json`, `icons*/`, レガシー `index.xml`/`index.jar`。 |
 | 設定 | **`repo_url` は `/repo` で終わる**。例 `https://patchforge.lan/fdroid/repo`。`repo_name`, `repo_description`, `repo_keyalias`, `keystore`, `keystorepass`, `keypass`, `keydname`。パスワードは `{env: VAR}` 参照可。**`signed_binaries` という設定は存在しない**。 |
 | メタデータ | `metadata/<applicationId>.yml`: `Categories`(list), `License`, `Summary`(≤80), `Description`(≤4000), `WebSite`, `SourceCode`, `AllowedAPKSigningKeys`(小文字SHA-256), `UpdateCheckMode: Static`, `ArchivePolicy`, `CurrentVersionCode`。`repo/*.apk` を走査するためローカルAPKへのパス指定は無い。`Binaries:` はビルド検証用URLなので混同しない。 |
-| 署名 | `fdroid update` が表示する SHA-256指紋（64hex）をクライアント登録URLに付ける: `https://morphe.lan/fdroid/repo?fingerprint=<64HEX>`。鍵/alias/keydname変更はrepo identity変更→全クライアント再登録必要。 |
+| 署名 | `fdroid update` が表示する SHA-256指紋（64hex）をクライアント登録URLに付ける: `https://patchforge.lan/fdroid/repo?fingerprint=<64HEX>`。`GET /api/repo/status` は未キャッシュ時に repo keystore から `keytool` で指紋を算出してキャッシュし、この `?fingerprint=` 付き URL を生成する。鍵/alias/keydname変更はrepo identity変更→全クライアント再登録必要。 |
 | 配信 | `repo/` を静的配信。**SPA fallback は絶対に不可**（クライアントが index.html を掴み署名検証失敗）。`HEAD`、`Content-Length`、`Last-Modified`、`ETag` を正しく返す。APKは Range(206)。MIME: `.apk`=`application/vnd.android.package-archive`, `.jar`=`application/java-archive`, `.json`=`application/json`。indexは短期キャッシュ、APKは immutable。配置は **APK→index の順**（`fdroid deploy` と同じ2段階）。 |
 | 署名の壁 | パッチ済みAPKは元と署名が異なるため同一 package id のまま更新すると Android/F-Droid ともに拒否。署名コピーは patched APK では不可。緩和策は **(a) 「Change package name」系パッチで別 applicationId にする（推奨・共存可）**、(b) アンインストール（データ消失）を利用者に説明、のいずれか。v3/v3.1 鍵ローテーションは fdroidserver 未対応。 |
 

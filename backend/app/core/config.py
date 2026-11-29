@@ -97,6 +97,14 @@ class Settings(BaseSettings):
     )
     key_alias: str = "server"
     key_dname: str = "CN=PatchForge Server,O=PatchForge,C=JP"
+    repo_keystore_pass: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "PATCHBAY_REPO_KEYSTOREPASS",
+            "PATCHFORGE_REPO_KEYSTOREPASS",
+            "MORPHE_REPO_KEYSTOREPASS",
+        ),
+    )
 
     # --- fdroid repo ------------------------------------------------------
     repo_url: str = Field(
@@ -249,6 +257,7 @@ class Settings(BaseSettings):
             "keystore_store_password": self.keystore_pass is not None,
             "keystore_key_password": self.key_pass is not None,
             "repo_keystore": self.repo_keystore_path.is_file(),
+            "repo_keystore_pass": self.repo_keystore_pass is not None,
             "morphe_jar": self.cli_jar.is_file(),
             "fdroid_config": self.fdroid_config_path.is_file(),
             "secrets_dir": Path(SECRETS_DIR).is_dir(),
