@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import yaml
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.models.tables import (
@@ -443,8 +444,13 @@ def test_render_config_requires_repo_suffix_and_env_passwords(tmp_path: Path):
         keystore_path=tmp_path / "k.p12",
     )
     assert "repo_url: https://patchforge.lan/fdroid/repo" in text
-    assert "keystorepass: '{env: PATCHBAY_REPO_KEYSTOREPASS}'" in text
-    assert "keypass: '{env: PATCHBAY_REPO_KEYPASS}'" in text
+    # fdroidserver's expand_env_dict expects a YAML mapping, not a quoted string.
+    assert "'{env:" not in text
+    assert "keystorepass: {env: PATCHBAY_REPO_KEYSTOREPASS}" in text
+    assert "keypass: {env: PATCHBAY_REPO_KEYSTOREPASS}" in text
+    payload = yaml.safe_load(text)
+    assert payload["keystorepass"] == {"env": "PATCHBAY_REPO_KEYSTOREPASS"}
+    assert payload["keypass"] == {"env": "PATCHBAY_REPO_KEYSTOREPASS"}
 
 
 def test_write_config_yml_is_private(tmp_path: Path):
@@ -1182,7 +1188,11 @@ def test_run_fdroid_update_bootstraps_config_and_create_key(tmp_path: Path, monk
     config = fdroid_dir / "config.yml"
     assert config.is_file()
     assert stat.S_IMODE(config.stat().st_mode) == 0o600
-    assert "keystorepass: '{env: PATCHBAY_REPO_KEYSTOREPASS}'" in config.read_text()
+    config_text = config.read_text()
+    assert "keystorepass: {env: PATCHBAY_REPO_KEYSTOREPASS}" in config_text
+    assert yaml.safe_load(config_text)["keystorepass"] == {
+        "env": "PATCHBAY_REPO_KEYSTOREPASS"
+    }
     assert captured["cmd"][0] == "/bin/true"
     assert "--create-key" in captured["cmd"]
     assert not result.index_generated
@@ -2187,3 +2197,107 @@ def test_prune_options_bundles_drops_removed_sources(tmp_path: Path):
     # Unresolvable CLI path style: keep everything rather than deleting choices.
     odd = [{"meta": {"source": "bundle-a.mpp"}, "patches": {}}]
     assert patcher.prune_options_bundles(odd, [mpp_a]) == odd
+
+
+def test_render_config_aligns_keypass_env_to_storepass():
+    text = publisher.render_config(
+        repo_url="https://patchforge.lan/fdroid/repo",
+        repo_name="PatchForge",
+        keystore_path="/tmp/keys/repo.keystore",
+        keypass_env="PATCHBAY_REPO_KEYPASS",
+    )
+    payload = yaml.safe_load(text)
+    assert payload["keystorepass"] == {"env": "PATCHBAY_REPO_KEYSTOREPASS"}
+    # PKCS12 cannot hold a different key password; the config must reference
+    # the same env var for both.
+    assert payload["keypass"] == {"env": "PATCHBAY_REPO_KEYSTOREPASS"}
+
+
+def test_ensure_repo_keystore_forces_keypass_equal_storepass(tmp_path: Path, monkeypatch):
+    target = tmp_path / "repo.keystore"
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        target.write_bytes(b"pkcs12")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(publisher.subprocess, "run", fake_run)
+    assert (
+        publisher.ensure_repo_keystore(
+            keystore_path=target,
+            alias="repo",
+            dname="CN=PatchForge Repository",
+            storepass="store-secret",
+            keypass="different-secret",
+        )
+        is True
+    )
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-storepass") + 1] == "store-secret"
+    # keytool/Java ignore a differing keypass for PKCS12, so we normalise it.
+    assert cmd[cmd.index("-keypass") + 1] == "store-secret"
+
+
+def test_run_fdroid_update_never_passes_create_key_with_existing_keystore(
+    tmp_path: Path, monkeypatch
+):
+    fdroid_dir = tmp_path / "fdroid"
+    fdroid_dir.mkdir()
+    keystore = tmp_path / "keys" / "repo.keystore"
+    keystore.parent.mkdir(parents=True)
+    keystore.write_bytes(b"pkcs12")
+    stub = SimpleNamespace(
+        repo_url="https://patchforge.lan/repo",
+        repo_name="PatchForge",
+        repo_description="LAN repo",
+        repo_keystore_path=keystore,
+        repo_key_alias="repo",
+        repo_key_dname="CN=PatchForge Repository",
+    )
+    monkeypatch.setattr(publisher, "_load_core_settings", lambda: stub)
+    monkeypatch.setattr(publisher, "check_apksigner", lambda *a, **k: "/bin/true")
+    captured: dict[str, list[str]] = {}
+
+    async def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return fake_result(list(cmd))
+
+    monkeypatch.setattr(publisher, "run_process", fake_run)
+    # Even an explicit create_key request must be suppressed: fdroidserver
+    # would abort with "Cowardily refusing to overwrite existing signing key setup!".
+    result = run(
+        publisher.run_fdroid_update(
+            fdroid_dir=fdroid_dir, fdroid_bin="/bin/true", create_key=True
+        )
+    )
+    assert "--create-key" not in captured["cmd"]
+    assert captured["cmd"][1] == "update"
+    assert not result.index_generated
+
+
+def test_run_fdroid_update_passes_create_key_only_without_keystore(
+    tmp_path: Path, monkeypatch
+):
+    fdroid_dir = tmp_path / "fdroid"
+    fdroid_dir.mkdir()
+    keystore = tmp_path / "keys" / "repo.keystore"  # deliberately absent
+    stub = SimpleNamespace(
+        repo_url="https://patchforge.lan/repo",
+        repo_name="PatchForge",
+        repo_description="LAN repo",
+        repo_keystore_path=keystore,
+        repo_key_alias="repo",
+        repo_key_dname="CN=PatchForge Repository",
+    )
+    monkeypatch.setattr(publisher, "_load_core_settings", lambda: stub)
+    monkeypatch.setattr(publisher, "check_apksigner", lambda *a, **k: "/bin/true")
+    captured: dict[str, list[str]] = {}
+
+    async def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return fake_result(list(cmd))
+
+    monkeypatch.setattr(publisher, "run_process", fake_run)
+    run(publisher.run_fdroid_update(fdroid_dir=fdroid_dir, fdroid_bin="/bin/true"))
+    assert "--create-key" in captured["cmd"]

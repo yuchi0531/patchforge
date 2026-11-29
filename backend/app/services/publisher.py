@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -33,6 +34,25 @@ from .proc import ProcessResult, run_process
 class PublisherError(RuntimeError):
     """Repository publishing failed."""
 
+
+logger = logging.getLogger("patchforge.publisher")
+
+
+class _EnvRef(str):
+    """YAML marker rendered as an inline ``{env: VAR}`` mapping.
+
+    fdroidserver's ``expand_env_dict`` expects a mapping, not a quoted string,
+    so ``keystorepass: '{env: VAR}'`` is broken while ``{env: VAR}`` works.
+    """
+
+
+def _represent_env_ref(dumper, data):
+    return dumper.represent_mapping(
+        "tag:yaml.org,2002:map", {"env": str(data)}, flow_style=True
+    )
+
+
+yaml.SafeDumper.add_representer(_EnvRef, _represent_env_ref)
 
 SIGNATURE_EXTENSIONS = {".apk", ".jar", ".json", ".xml", ".yml"}
 TEXT_EXTENSIONS = {".json", ".xml", ".yml", ".txt"}
@@ -143,7 +163,7 @@ def render_config(
     keypass_env: str = "PATCHBAY_REPO_KEYPASS",
     extra: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render ``config.yml``; passwords are ``{env: VAR}`` references (SPEC §2.4)."""
+    """Render ``config.yml``; passwords are unquoted ``{env: VAR}`` mappings (SPEC §2.4)."""
     if not repo_url.rstrip("/").endswith("/repo"):
         raise PublisherError(f"repo_url must end with '/repo': {repo_url!r}")
     if not Path(keystore_path).is_absolute():
@@ -154,10 +174,20 @@ def render_config(
         "repo_description": repo_description or repo_name,
         "repo_keyalias": keyalias,
         "keystore": str(keystore_path),
-        "keystorepass": "{env: " + storepass_env + "}",
-        "keypass": "{env: " + keypass_env + "}",
+        "keystorepass": _EnvRef(storepass_env),
+        "keypass": _EnvRef(keypass_env),
         "keydname": keydname,
     }
+    if keypass_env != storepass_env:
+        # PKCS12 keystores cannot hold distinct store/key passwords; make the
+        # config reference the store password for both.
+        logger.warning(
+            "PKCS12 keystores share store/key passwords; ignoring keypass env %s in favour of %s",
+            keypass_env,
+            storepass_env,
+        )
+        keypass_env = storepass_env
+        payload["keypass"] = _EnvRef(storepass_env)
     if extra:
         payload.update(dict(extra))
     return yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
@@ -378,6 +408,30 @@ def index_fingerprint(repo_dir: str | Path) -> str | None:
     return str(raw).replace(":", "").replace(" ", "").lower() or None
 
 
+def repo_keystore_path(
+    fdroid_dir: str | Path,
+    *,
+    config_path: str | Path | None = None,
+    settings: object | None = None,
+) -> Path | None:
+    """Resolve the repo keystore from ``config.yml`` (or Settings)."""
+    config = Path(config_path) if config_path else Path(fdroid_dir) / "config.yml"
+    if config.is_file():
+        try:
+            payload = yaml.safe_load(config.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            payload = {}
+        raw = payload.get("keystore") if isinstance(payload, dict) else None
+        if isinstance(raw, Mapping):
+            env_name = raw.get("env")
+            raw = os.environ.get(str(env_name)) if env_name else None
+        if raw:
+            return Path(str(raw)).expanduser()
+    resolved = settings or _load_core_settings()
+    raw = getattr(resolved, "repo_keystore_path", None) if resolved is not None else None
+    return Path(raw).expanduser() if raw else None
+
+
 def metadata_exists(metadata_dir: str | Path, package_name: str) -> bool:
     return (Path(metadata_dir) / f"{package_name}.yml").is_file()
 
@@ -438,6 +492,8 @@ async def run_fdroid_update(
     check_apksigner(run_env.get("PATCHBAY_APKSIGNER") or run_env.get("PATCHFORGE_APKSIGNER"))
     ensure_fdroid_layout(directory, env=run_env)
     first_run = not index_exists(directory / "repo")
+    keystore_path = repo_keystore_path(directory)
+    keystore_present = bool(keystore_path and keystore_path.is_file())
     binary = (
         fdroid_bin
         or run_env.get("PATCHBAY_FDROID_BIN")
@@ -447,7 +503,10 @@ async def run_fdroid_update(
     args: list[str] = [binary, "update"]
     if create_metadata:
         args.append("-c")
-    if create_key or first_run:
+    # ``fdroid update --create-key`` refuses to run when a signing key setup
+    # already exists ("Cowardily refusing to overwrite..."), so only pass it
+    # when there is no keystore file at all.
+    if (create_key or first_run) and not keystore_present:
         # First run: let fdroidserver generate the repo key from config.yml
         # (passwords there are ``{env: ...}`` references).
         args.append("--create-key")
@@ -507,11 +566,19 @@ def ensure_repo_keystore(
     if target.is_file() and target.stat().st_size > 0:
         return False
     store = storepass or _env_first(REPO_STOREPASS_ALIASES)
-    key = keypass or _env_first(REPO_KEYPASS_ALIASES) or store
+    requested_key = keypass or _env_first(REPO_KEYPASS_ALIASES) or store
     if not store:
         # Without a password we cannot create it; fdroid will do so itself if
         # its config references a password it can resolve.
         return False
+    if requested_key != store:
+        # PKCS12 (modern JDK default) ignores a keypass different from storepass.
+        logger.warning(
+            "PKCS12 repo keystore requires keypass == keystorepass; ignoring the "
+            "differing key password for %s",
+            target,
+        )
+    key = store
     binary = shutil.which(keytool_bin)
     if not binary:
         raise PublisherError(
