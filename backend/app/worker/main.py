@@ -650,6 +650,10 @@ class BuildExecutor:
             raise BuildFailure("resolve-bundles", "no enabled patch source for this profile")
 
         client = await self.client()
+        try:
+            refresh_jar: Path | None = self.cli_jar
+        except Exception:  # noqa: BLE001 - catalogue CLI is optional here
+            refresh_jar = None
         failures: list[str] = []
         for source_id in ids:
             source = session.get(PatchSource, source_id)
@@ -667,7 +671,11 @@ class BuildExecutor:
                 continue
             try:
                 result = await sources.refresh_source(
-                    session, source, paths=self.paths, client=client
+                    session,
+                    source,
+                    paths=self.paths,
+                    client=client,
+                    cli_jar=refresh_jar,
                 )
                 signature = (result.get("signature") or {}).get("detail", "n/a")
                 append_build_log(

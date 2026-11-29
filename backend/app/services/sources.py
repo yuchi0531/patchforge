@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 import httpx
 from sqlmodel import Session, select
@@ -177,10 +177,38 @@ def manifest_url_for(
     raise SourceError(f"cannot derive patches-bundle.json URL from {raw!r}")
 
 
+def _sibling_url(url: str, filename: str = "patches-list.json") -> str:
+    parsed = urlparse(normalize_download_url(url))
+    parent = parsed.path.rsplit("/", 1)[0]
+    return urlunparse(parsed._replace(path=f"{parent}/{filename}"))
+
+
 def patches_list_url_for(manifest_url: str) -> str:
     """``.../patches-bundle.json`` -> ``.../patches-list.json``."""
     base = normalize_download_url(manifest_url)
-    return re.sub(r"patches-bundle\.json(\?.*)?$", r"patches-list.json\1", base)
+    if base.endswith(".json"):
+        return re.sub(r"patches-bundle\.json(\?.*)?$", r"patches-list.json\1", base)
+    return _sibling_url(base)
+
+
+def catalog_url_candidates(
+    manifest_url: str,
+    download_url: str | None = None,
+) -> list[str]:
+    """Where a source's ``patches-list.json`` may live.
+
+    1. next to ``patches-bundle.json`` (raw repo root for GitHub sources),
+    2. next to the ``.mpp`` download asset (piko-newx publishes the list only
+       as a release asset, e.g. ``.../releases/download/v3.75.0/patches-list.json``).
+    """
+    candidates: list[str] = []
+    for url in (manifest_url, download_url):
+        if not url:
+            continue
+        candidate = _sibling_url(url)
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
 
 
 def source_manifest_url(source: PatchSource, *, branch: str | None = None) -> str:
@@ -463,6 +491,7 @@ class BundleManifest:
     description: str | None = None
     created_at: str | None = None
     sha256: str | None = None
+    app_version: str | None = None
     source_url: str | None = None
     raw: dict = field(default_factory=dict)
 
@@ -491,6 +520,13 @@ class BundleManifest:
             description=payload.get("description"),
             created_at=payload.get("created_at") or payload.get("createdAt"),
             sha256=payload.get("sha256") or payload.get("sha_256") or payload.get("checksum"),
+            app_version=str(
+                payload.get("app_version")
+                or payload.get("appVersion")
+                or payload.get("target_version")
+                or ""
+            ).strip()
+            or None,
             source_url=source_url,
             raw=payload,
         )
@@ -503,6 +539,7 @@ class BundleManifest:
             "description": self.description,
             "created_at": self.created_at,
             "sha256": self.sha256,
+            "app_version": self.app_version,
             "source_url": self.source_url,
             "key_fingerprint": key_fingerprint(self.public_key),
         }
@@ -553,60 +590,314 @@ class CatalogUpdate:
         }
 
 
-def parse_patches_list(payload: Any) -> list[CatalogPatch]:
-    """Parse ``patches-list.json`` into ``CatalogPatch`` objects (SPEC §2.1)."""
+def _app_version_targets(app_version: str | None) -> list[dict]:
+    return [{"version": str(app_version)}] if app_version else []
+
+
+def _wildcard_packages(app_version: str | None) -> list[dict]:
+    return [{"packageName": "*", "targets": _app_version_targets(app_version)}]
+
+
+def _display_name_from_packages(packages: Sequence[Mapping[str, Any]]) -> str | None:
+    for package in packages:
+        candidate = (
+            package.get("name")
+            or package.get("displayName")
+            or package.get("display_name")
+        )
+        if candidate and str(candidate).strip():
+            return str(candidate).strip()
+    return None
+
+
+def _patch_from_dict(item: Mapping[str, Any], index: int, app_version: str | None) -> CatalogPatch:
+    compatible = item.get("compatiblePackages") or item.get("compatible_packages") or []
+    if isinstance(compatible, dict):
+        compatible = [compatible]
+    packages = [dict(package) for package in compatible if isinstance(package, Mapping)]
+    apk_type = None
+    for package in packages:
+        candidate = package.get("apkFileType") or package.get("apk_file_type")
+        if candidate:
+            apk_type = str(candidate)
+            break
+    if not packages:
+        # No package metadata: keep a wildcard row so the patch still shows up.
+        packages = _wildcard_packages(app_version)
+    return CatalogPatch(
+        name=str(item.get("name") or f"patch-{index}"),
+        description=str(item.get("description") or ""),
+        app_display_name=_display_name_from_packages(packages),
+        default=bool(item.get("default")),
+        category=item.get("category") or None,
+        compatible_packages=packages,
+        options=[o for o in (item.get("options") or []) if isinstance(o, Mapping)],
+        apk_file_type=apk_type,
+        index=index,
+    )
+
+
+def _patch_from_name(name: str, index: int, app_version: str | None) -> CatalogPatch:
+    """``patches-list.json`` may be a bare ``list[str]`` of patch names."""
+    return CatalogPatch(
+        name=name,
+        description="",
+        app_display_name=None,
+        default=True,
+        category=None,
+        compatible_packages=_wildcard_packages(app_version),
+        options=[],
+        apk_file_type=None,
+        index=index,
+    )
+
+
+def parse_patches_list(payload: Any, *, app_version: str | None = None) -> list[CatalogPatch]:
+    """Parse ``patches-list.json``.
+
+    Supported shapes:
+
+    * ``{"version": ..., "patches": [{...}]}`` (SPEC §2.1),
+    * a bare ``[{...}]`` array,
+    * a bare ``["NewX: Remove ads", "NewX: Disable blur effects", ...]`` array
+      (piko-newx publishes only names; ``app_version`` supplies target versions),
+    * a JSON string of any of the above.
+    """
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
         except ValueError as exc:
             raise SourceError(f"patches-list.json is not JSON: {exc}") from exc
-    if not isinstance(payload, dict):
-        raise SourceError("patches-list.json is not an object")
-    raw_patches = payload.get("patches") or []
-    if not isinstance(raw_patches, list):
+
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        entries = payload.get("patches") or []
+    else:
+        raise SourceError("patches-list.json is not an object or array")
+    if not isinstance(entries, list):
         raise SourceError("patches-list.json 'patches' is not a list")
 
     result: list[CatalogPatch] = []
-    for index, item in enumerate(raw_patches):
-        if not isinstance(item, dict):
-            continue
-        compatible = item.get("compatiblePackages") or item.get("compatible_packages") or []
-        if isinstance(compatible, dict):
-            compatible = [compatible]
-        apk_type = None
-        for package in compatible:
-            if isinstance(package, dict):
-                candidate = package.get("apkFileType") or package.get("apk_file_type")
-                if candidate:
-                    apk_type = str(candidate)
+    for index, item in enumerate(entries):
+        if isinstance(item, str):
+            name = item.strip()
+            if name:
+                result.append(_patch_from_name(name, index, app_version))
+        elif isinstance(item, Mapping):
+            result.append(_patch_from_dict(item, index, app_version))
+    return result
+
+
+def catalog_is_minimal(patches: Sequence[CatalogPatch]) -> bool:
+    """True when the catalogue lacks package/description/option detail."""
+    if not patches:
+        return True
+    for patch in patches:
+        if patch.description or patch.options:
+            return False
+        for package in patch.compatible_packages:
+            package_name = str(package.get("packageName") or package.get("package_name") or "*")
+            if package_name not in {"", "*"}:
+                return False
+    return True
+
+
+_KEY_LINE = re.compile(r"^(?P<key>[A-Za-z][A-Za-z0-9 _/.-]*?)\s*[:=]\s*(?P<value>.*)$")
+_NAME_KEYS = {"name", "patch name", "patch"}
+_DESCRIPTION_KEYS = {"description", "patch description"}
+_DEFAULT_KEYS = {"enabled", "default", "default enabled", "enabled by default"}
+_PACKAGE_KEYS = {"compatible packages", "compatible package", "packages", "supported packages"}
+_VERSION_KEYS = {"compatible versions", "versions", "target versions", "supported versions"}
+_OPTION_KEYS = {"options", "patch options"}
+
+
+def _parse_bool(text: str) -> bool:
+    return str(text).strip().lower() in {"true", "yes", "1", "enabled", "on"}
+
+
+def parse_list_patches_output(text: str, *, app_version: str | None = None) -> list[CatalogPatch]:
+    """Parse ``list-patches --with-packages --with-versions --with-options``.
+
+    Accepts JSON output when the CLI emits it, and otherwise a tolerant
+    ``Name:``-block format (the shape ReVanced/Morphe CLIs print).
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return []
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except ValueError:
+            payload = None
+        if payload is not None:
+            patches = parse_patches_list(payload, app_version=app_version)
+            if patches:
+                return patches
+
+    patches: list[CatalogPatch] = []
+    current: dict[str, Any] | None = None
+    packages: list[dict] = []
+    versions: list[str] = []
+    options_lines: list[str] = []
+    mode: str | None = None
+
+    def finish() -> None:
+        nonlocal current, packages, versions, options_lines, mode
+        if current is None:
+            return
+        options: list[dict] = []
+        if options_lines:
+            blob = "\n".join(options_lines).strip()
+            for candidate in (blob, blob.replace("\n", "")):
+                try:
+                    parsed = json.loads(candidate)
+                except ValueError:
+                    continue
+                if isinstance(parsed, list):
+                    options = [item for item in parsed if isinstance(item, dict)]
                     break
-        display_name = None
-        for package in compatible:
-            if not isinstance(package, dict):
-                continue
-            candidate = (
-                package.get("name")
-                or package.get("displayName")
-                or package.get("display_name")
-            )
-            if candidate:
-                display_name = str(candidate).strip() or None
-            if display_name:
-                break
-        result.append(
+        targets = [{"version": version} for version in versions]
+        package_entries = [dict(package) for package in packages]
+        if package_entries:
+            for entry in package_entries:
+                entry.setdefault("targets", targets)
+        elif app_version or targets:
+            package_entries = [
+                {"packageName": "*", "targets": targets or _app_version_targets(app_version)}
+            ]
+        patches.append(
             CatalogPatch(
-                name=str(item.get("name") or f"patch-{index}"),
-                description=str(item.get("description") or ""),
-                app_display_name=display_name,
-                default=bool(item.get("default")),
-                category=item.get("category") or None,
-                compatible_packages=[p for p in compatible if isinstance(p, dict)],
-                options=[o for o in (item.get("options") or []) if isinstance(o, dict)],
-                apk_file_type=apk_type,
-                index=index,
+                name=current["name"],
+                description=current.get("description", ""),
+                app_display_name=None,
+                default=bool(current.get("default", False)),
+                category=current.get("category"),
+                compatible_packages=package_entries,
+                options=options,
+                index=len(patches),
             )
         )
-    return result
+        current = None
+        packages = []
+        versions = []
+        options_lines = []
+        mode = None
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            continue
+        match = _KEY_LINE.match(line.strip())
+        key = match.group("key").strip().lower() if match else None
+        if key in _NAME_KEYS:
+            finish()
+            name = match.group("value").strip().strip('"').strip("'")
+            if not name:
+                continue
+            current = {"name": name}
+            continue
+        if key is not None:
+            if key in _DESCRIPTION_KEYS:
+                if current is not None:
+                    current["description"] = match.group("value").strip()
+                mode = None
+                continue
+            if key in _DEFAULT_KEYS:
+                if current is not None:
+                    current["default"] = _parse_bool(match.group("value"))
+                mode = None
+                continue
+            if key in _PACKAGE_KEYS:
+                mode = "packages"
+                value = match.group("value").strip()
+                if value:
+                    packages.append({"packageName": value})
+                continue
+            if key in _VERSION_KEYS:
+                mode = "versions"
+                value = match.group("value").strip()
+                if value:
+                    versions.extend(part.strip() for part in re.split(r"[, ]+", value) if part.strip())
+                continue
+            if key in _OPTION_KEYS:
+                mode = "options"
+                value = match.group("value").strip()
+                if value:
+                    options_lines.append(value)
+                continue
+            if key in {"category", "categories"} and current is not None:
+                current["category"] = match.group("value").strip() or None
+            mode = None
+            continue
+
+        stripped_line = line.strip().lstrip("-*•").strip()
+        if not stripped_line:
+            continue
+        if mode == "packages":
+            packages.append({"packageName": stripped_line.split()[0]})
+        elif mode == "versions":
+            versions.extend(part.strip() for part in re.split(r"[, ]+", stripped_line) if part.strip())
+        elif mode == "options":
+            options_lines.append(stripped_line)
+        elif current is None:
+            # A bare list of names (some CLIs drop the "Name:" prefix).
+            patches.append(_patch_from_name(stripped_line, len(patches), app_version))
+
+    finish()
+    return patches
+
+
+def build_list_patches_args(
+    *,
+    cli_jar: str | Path,
+    mpp_path: str | Path,
+    java: str = "java",
+    jvm_args: Sequence[str] = (),
+) -> list[str]:
+    return [
+        java,
+        *jvm_args,
+        "-jar",
+        str(cli_jar),
+        "list-patches",
+        f"--patches={mpp_path}",
+        "--with-packages",
+        "--with-versions",
+        "--with-options",
+    ]
+
+
+async def list_patches_via_cli(
+    *,
+    cli_jar: str | Path,
+    mpp_path: str | Path,
+    app_version: str | None = None,
+    java: str | None = None,
+    timeout: float = 300.0,
+    env: Mapping[str, str] | None = None,
+    log_path: str | Path | None = None,
+) -> list[CatalogPatch]:
+    """Extract the real catalogue from the bundle via the Morphe CLI."""
+    jar = Path(cli_jar)
+    if not jar.is_file():
+        raise FileNotFoundError(f"Morphe CLI jar not found: {jar}")
+    if not Path(mpp_path).is_file():
+        raise FileNotFoundError(f"patch bundle not found: {mpp_path}")
+    java_bin = resolve_java(java)
+    run_env = dict(env or {})
+    if "MORPHE_DATA_DIR" not in run_env:
+        run_env["MORPHE_DATA_DIR"] = str(paths_from_settings(None).morphe_data_dir)
+    args = build_list_patches_args(cli_jar=jar, mpp_path=mpp_path, java=java_bin)
+    process: ProcessResult = await run_process(
+        args, timeout=timeout, env=run_env, log_path=log_path
+    )
+    if not process.ok:
+        raise MorpheCliError(
+            "list-patches failed "
+            f"(exit={process.returncode}, timeout={process.timed_out}): {process.tail(1500)}"
+        )
+    return parse_list_patches_output(process.stdout, app_version=app_version)
 
 
 def _compatible_versions_json(package: dict) -> str:
@@ -717,6 +1008,16 @@ def update_catalog(
 # ---------------------------------------------------------------------------
 # Source refresh
 # ---------------------------------------------------------------------------
+def _payload_is_names_only(payload: Any) -> bool:
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        entries = payload.get("patches") or []
+    else:
+        return False
+    return bool(entries) and all(isinstance(entry, str) for entry in entries)
+
+
 @dataclass
 class SourceRefreshResult:
     source_id: int
@@ -732,6 +1033,8 @@ class SourceRefreshResult:
     catalog: CatalogUpdate | None = None
     key_fingerprint: str | None = None
     key_newly_pinned: bool = False
+    catalog_url: str | None = None
+    catalog_source: str | None = None
     patches_list_error: str | None = None
 
     def to_dict(self) -> dict:
@@ -749,6 +1052,8 @@ class SourceRefreshResult:
             "signature": self.signature.to_dict() if self.signature else None,
             "catalog": self.catalog.to_dict() if self.catalog else None,
             "catalog_count": self.catalog.total if self.catalog else 0,
+            "catalog_url": self.catalog_url,
+            "catalog_source": self.catalog_source,
             "patches_list_error": self.patches_list_error,
             "last_version": self.bundle_version,
             "message": (
@@ -795,6 +1100,7 @@ async def refresh_source(
     client: httpx.AsyncClient | None = None,
     force: bool = False,
     allow_key_change: bool | None = None,
+    cli_jar: str | Path | None = None,
     now: datetime | None = None,
 ) -> dict:
     """Fetch a source manifest, sync the ``.mpp`` bundle and its catalog.
@@ -803,6 +1109,7 @@ async def refresh_source(
     so the bridge can pass it); the return value is a JSON-ready dict.
     """
     resolved_paths = paths or paths_from_settings(settings)
+    jar_path = Path(cli_jar) if cli_jar else cli_jar_from_settings(settings)
     timestamp = now or datetime.now(timezone.utc)
     manifest_url = source_manifest_url(source)
 
@@ -898,23 +1205,67 @@ async def refresh_source(
     session.commit()
 
     # Catalog ---------------------------------------------------------
-    list_url = patches_list_url_for(manifest_url)
-    try:
-        payload = await fetch_json(list_url, client=client)
-        catalog_patches = parse_patches_list(payload)
-        if not catalog_patches:
-            raise SourceError("patches-list.json contains no patches")
-        result.catalog = update_catalog(session, int(bundle.id or 0), catalog_patches)
-        session.commit()
-    except (httpx.HTTPError, SourceError) as exc:
+    catalog_errors: list[str] = []
+    catalog_payload: Any = None
+    for candidate in catalog_url_candidates(manifest_url, manifest.download_url):
+        try:
+            catalog_payload = await fetch_json(candidate, client=client)
+            result.catalog_url = candidate
+            break
+        except (httpx.HTTPError, SourceError) as exc:
+            catalog_errors.append(f"{candidate}: {exc}")
+
+    patches: list[CatalogPatch] = []
+    if catalog_payload is not None:
+        try:
+            patches = parse_patches_list(catalog_payload, app_version=manifest.app_version)
+            result.catalog_source = "json"
+        except SourceError as exc:
+            catalog_errors.append(f"{result.catalog_url or 'catalog'}: {exc}")
+            patches = []
+    names_only = _payload_is_names_only(catalog_payload)
+    if not patches and catalog_payload is None:
+        names_only = True  # no JSON at all: the CLI is the only remaining source
+
+    needs_cli = (not patches) or names_only or catalog_is_minimal(patches)
+    cli_error: str | None = None
+    if needs_cli:
+        jar = jar_path
+        if jar is None:
+            try:
+                jar = resolve_cli_jar()
+            except Exception as exc:  # noqa: BLE001 - optional fallback
+                cli_error = f"Morphe CLI unavailable: {exc}"
+        if jar is not None:
+            try:
+                cli_patches = await list_patches_via_cli(
+                    cli_jar=jar,
+                    mpp_path=mpp_path,
+                    app_version=manifest.app_version,
+                    env=env_from_settings(settings),
+                )
+                if cli_patches:
+                    patches = cli_patches
+                    result.catalog_source = "cli"
+            except Exception as exc:  # noqa: BLE001 - keep the JSON fallback
+                cli_error = f"list-patches failed: {exc}"
+
+    if patches:
+        try:
+            result.catalog = update_catalog(
+                session, int(bundle.id or 0), patches
+            )
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - never fail refresh on catalogue
+            session.rollback()
+            result.catalog = None
+            result.patches_list_error = f"catalog update failed: {exc}"
+    else:
         session.rollback()
-        result.patches_list_error = f"failed to fetch {list_url}: {exc}"
-        # An existing catalog stays valid; a brand new bundle without a
-        # catalog would make the build unusable, so surface it loudly.
-        if not session.exec(
-            select(PatchCatalog).where(PatchCatalog.bundle_id == bundle.id)
-        ).first():
-            raise SourceError(result.patches_list_error) from exc
+        notes = list(catalog_errors)
+        if cli_error:
+            notes.append(cli_error)
+        result.patches_list_error = "; ".join(notes) or "no catalogue available"
 
     return result.to_dict()
 

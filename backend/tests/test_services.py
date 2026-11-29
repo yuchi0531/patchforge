@@ -1756,6 +1756,8 @@ def test_publisher_metadata_is_rolled_back_on_failure(
 def test_refresh_source_keeps_bundle_when_catalog_fetch_fails(
     session: Session, paths: Paths
 ):
+    # Both manifest-sibling and release-sibling catalog URLs return 500 and no
+    # CLI is available: the refresh must still keep the verified bundle.
     mpp_bytes = b"mpp-bytes"
     manifest = {
         "version": "2.4.0",
@@ -1781,10 +1783,17 @@ def test_refresh_source_keeps_bundle_when_catalog_fetch_fails(
 
     async def refresh():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            return await sources.refresh_source(session, source, paths=paths, client=client)
+            return await sources.refresh_source(
+                session,
+                source,
+                paths=paths,
+                client=client,
+                cli_jar=paths.data / "missing-cli.jar",
+            )
 
-    with pytest.raises(sources.SourceError):
-        run(refresh())
+    result = run(refresh())
+    assert result["version"] == "2.4.0"
+    assert "catalog" not in result or result["catalog"] is None
 
     bundles = session.exec(select(PatchBundle)).all()
     assert len(bundles) == 1
@@ -1933,7 +1942,7 @@ def test_pinned_certificate_must_be_readable(tmp_path: Path):
     assert any("pinned certificate could not be verified" in error for error in report.errors)
 
 
-def test_empty_catalog_is_rejected(session: Session, paths: Paths):
+def test_empty_catalog_does_not_fail_refresh(session: Session, paths: Paths):
     mpp_bytes = b"mpp-bytes"
     manifest = {"version": "2.4.0", "download_url": "example.test/patches-2.4.0.mpp"}
 
@@ -1956,10 +1965,16 @@ def test_empty_catalog_is_rejected(session: Session, paths: Paths):
 
     async def refresh():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            return await sources.refresh_source(session, source, paths=paths, client=client)
+            return await sources.refresh_source(
+                session,
+                source,
+                paths=paths,
+                client=client,
+                cli_jar=paths.data / "missing-cli.jar",
+            )
 
-    with pytest.raises(sources.SourceError):
-        run(refresh())
+    result = run(refresh())
+    assert result["version"] == "2.4.0"
     assert session.exec(select(PatchCatalog)).all() == []
 
 
@@ -2387,3 +2402,184 @@ def test_scheduler_interval_legacy_key_fallback(session: Session):
     session.add(Setting(key="scheduler_interval_minutes", value_json="90"))
     session.commit()
     assert scheduler.scheduler_interval_minutes(session) == 90
+
+
+def test_refresh_source_falls_back_to_release_asset_catalog(session: Session, paths: Paths):
+    """piko-newx: no repo-root patches-list.json, but a release asset list[str]."""
+    names = ["NewX: Remove ads", "NewX: Disable blur effects"]
+    mpp_bytes = b"piko-newx-mpp"
+    manifest = {
+        "version": "3.75.0",
+        "app_version": "3.75.0",
+        # Scheme-less like the official Morphe bundle.
+        "download_url": "github.com/crimera/piko-newx/releases/download/v3.75.0/patches-3.75.0.mpp",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("patches-bundle.json"):
+            return httpx.Response(200, json=manifest)
+        if path.endswith("patches-3.75.0.mpp"):
+            return httpx.Response(200, content=mpp_bytes)
+        if path.endswith("patches-list.json"):
+            if "/releases/download/" in path:
+                return httpx.Response(200, json=names)
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    source = PatchSource(
+        name="piko-newx",
+        kind="manifest",
+        manifest_url="https://raw.githubusercontent.com/crimera/piko-newx/main/patches-bundle.json",
+        enabled=True,
+    )
+    session.add(source)
+    session.commit()
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sources.refresh_source(
+                session,
+                source,
+                paths=paths,
+                client=client,
+                cli_jar=paths.data / "missing-cli.jar",
+            )
+
+    result = run(refresh())
+    assert result["version"] == "3.75.0"
+    assert result["catalog_count"] == 2
+    assert "/releases/download/" in (result["catalog_url"] or "")
+    rows = session.exec(select(PatchCatalog)).all()
+    assert {row.patch_name for row in rows} == set(names)
+    assert all(row.default_enabled for row in rows)
+    assert all(row.package_name == "*" for row in rows)
+    first = next(row for row in rows if row.patch_name == names[0])
+    assert json.loads(first.compatible_versions) == ["3.75.0"]
+
+
+def test_parse_list_patches_output_extracts_full_catalog(tmp_path: Path, monkeypatch):
+    text = "\n".join(
+        [
+            "Name: NewX: Remove ads",
+            "Description: Removes ads from the NewX timeline",
+            "Enabled: true",
+            "Compatible packages:",
+            "  com.newx.app",
+            "Compatible versions:",
+            "  3.75.0",
+            "Options:",
+            '  [{"key":"hide-ads","title":"Hide ads","type":"kotlin.Boolean","default":true}]',
+            "Name: NewX: Disable blur effects",
+            "Description: Turns off blur effects",
+            "Enabled: false",
+            "Compatible packages:",
+            "  com.newx.app",
+            "Compatible versions:",
+            "  3.75.0",
+        ]
+    )
+    patches = sources.parse_list_patches_output(text, app_version="3.75.0")
+    assert [patch.name for patch in patches] == [
+        "NewX: Remove ads",
+        "NewX: Disable blur effects",
+    ]
+    first = patches[0]
+    assert first.description == "Removes ads from the NewX timeline"
+    assert first.default_enabled is True
+    assert first.compatible_packages[0]["packageName"] == "com.newx.app"
+    assert first.compatible_packages[0]["targets"] == [{"version": "3.75.0"}]
+    assert first.options[0]["key"] == "hide-ads"
+    assert patches[1].default_enabled is False
+
+    jar = tmp_path / "morphe.jar"
+    jar.write_bytes(b"jar")
+    mpp = tmp_path / "patches.mpp"
+    mpp.write_bytes(b"mpp")
+    captured: dict[str, list[str]] = {}
+
+    async def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        return fake_result(list(cmd), stdout=text)
+
+    monkeypatch.setattr(sources, "run_process", fake_run)
+    cli_patches = run(
+        sources.list_patches_via_cli(cli_jar=jar, mpp_path=mpp, app_version="3.75.0")
+    )
+    assert [patch.name for patch in cli_patches] == [
+        "NewX: Remove ads",
+        "NewX: Disable blur effects",
+    ]
+    assert "list-patches" in captured["cmd"]
+    assert "--with-packages" in captured["cmd"]
+    assert "--with-versions" in captured["cmd"]
+    assert "--with-options" in captured["cmd"]
+    assert f"--patches={mpp}" in captured["cmd"]
+
+
+def test_refresh_source_prefers_cli_catalog_over_names_only_json(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    mpp_bytes = b"piko-mpp"
+    manifest = {
+        "version": "3.75.0",
+        "app_version": "3.75.0",
+        "download_url": "github.com/crimera/piko-newx/releases/download/v3.75.0/patches-3.75.0.mpp",
+    }
+    names = ["NewX: Remove ads"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("patches-bundle.json"):
+            return httpx.Response(200, json=manifest)
+        if path.endswith("patches-3.75.0.mpp"):
+            return httpx.Response(200, content=mpp_bytes)
+        if path.endswith("patches-list.json") and "/releases/download/" in path:
+            return httpx.Response(200, json=names)
+        return httpx.Response(404)
+
+    source = PatchSource(
+        name="piko-newx",
+        kind="manifest",
+        manifest_url="https://raw.githubusercontent.com/crimera/piko-newx/main/patches-bundle.json",
+        enabled=True,
+    )
+    session.add(source)
+    session.commit()
+
+    async def fake_cli(**kwargs):
+        return [
+            sources.CatalogPatch(
+                name="NewX: Remove ads",
+                description="Removes ads",
+                default=False,
+                compatible_packages=[
+                    {
+                        "packageName": "com.newx.app",
+                        "targets": [{"version": "3.75.0"}],
+                    }
+                ],
+                options=[{"key": "hide-ads", "type": "kotlin.Boolean", "default": True}],
+            )
+        ]
+
+    monkeypatch.setattr(sources, "list_patches_via_cli", fake_cli)
+    jar = tmp_path / "morphe.jar"
+    jar.write_bytes(b"jar")
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sources.refresh_source(
+                session,
+                source,
+                paths=paths,
+                client=client,
+                cli_jar=jar,
+            )
+
+    result = run(refresh())
+    assert result["catalog_source"] == "cli"
+    row = session.exec(select(PatchCatalog)).all()[0]
+    assert row.package_name == "com.newx.app"
+    assert row.default_enabled is False
+    assert json.loads(row.options_json)[0]["key"] == "hide-ads"

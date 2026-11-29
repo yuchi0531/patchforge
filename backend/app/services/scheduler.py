@@ -406,7 +406,12 @@ async def scan_once(
                             await refresh_fn(session, source)
                         else:
                             await sources_service.refresh_source(
-                                session, source, paths=resolved_paths, client=client, now=started
+                                session,
+                                source,
+                                paths=resolved_paths,
+                                client=client,
+                                cli_jar=cli_jar,
+                                now=started,
                             )
                     except Exception as exc:  # noqa: BLE001 - one source must not kill the scan
                         report.error(
