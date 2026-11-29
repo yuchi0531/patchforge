@@ -48,6 +48,11 @@ logger = logging.getLogger("patchforge.profiles")
 
 
 # ------------------------------------------------------------------ helpers
+def profile_read(session: Session, row: Profile) -> ProfileRead:
+    """Public serializer used by other routers (apps' ensure-profile)."""
+    return _to_read(session, row)
+
+
 def _find_profile(session: Session, profile_id: int) -> Profile:
     row = session.get(Profile, profile_id)
     if row is None:
@@ -520,12 +525,21 @@ def get_profile_options(
 ) -> list[Any]:
     row = _find_profile(session, profile_id)
     payload = read_options(row)
-    if not payload:
-        app_row = _find_app(session, row.app_id)
-        sources = validate_sources(session, [int(v) for v in loads_list(row.enabled_sources_json)])
-        payload = _initialize_options(session, settings, row, app_row, sources)
-        session.add(row)
-        session.commit()
+    initialized = bool(row.options_path and Path(row.options_path).is_file())
+    if not initialized:
+        source_ids = [int(v) for v in loads_list(row.enabled_sources_json)]
+        if source_ids:
+            app_row = _find_app(session, row.app_id)
+            sources = validate_sources(session, source_ids)
+            payload = _initialize_options(session, settings, row, app_row, sources)
+            session.add(row)
+            session.commit()
+        else:
+            # A profile without sources is valid (the UI can add them later).
+            payload = []
+            write_options(settings, row, payload)
+            session.add(row)
+            session.commit()
     response.headers["X-Options-Path"] = row.options_path or ""
     response.headers["X-Options-Initialized"] = "true" if payload else "false"
     response.headers["Cache-Control"] = "no-store"
@@ -558,8 +572,14 @@ def reset_profile_options(
 ) -> list[Any]:
     """Re-run ``options-create`` (merges new bundle patches with defaults)."""
     row = _find_profile(session, profile_id)
+    source_ids = [int(v) for v in loads_list(row.enabled_sources_json)]
+    if not source_ids:
+        write_options(settings, row, [])
+        session.add(row)
+        session.commit()
+        return []
     app_row = _find_app(session, row.app_id)
-    sources = validate_sources(session, [int(v) for v in loads_list(row.enabled_sources_json)])
+    sources = validate_sources(session, source_ids)
     result = call(
         ["app.services.sources.sync_options", "app.services.sources.initialize_options"],
         session,

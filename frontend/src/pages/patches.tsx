@@ -5,7 +5,7 @@ import {
   FilterIcon,
   HammerIcon,
   Loader2Icon,
-  PlusIcon,
+  PackageIcon,
   RotateCcwIcon,
   SaveIcon,
   SearchIcon,
@@ -89,15 +89,6 @@ type PatchRow = {
   values: Record<string, unknown>
 }
 
-type ProfileForm = {
-  app_id: string
-  name: string
-  sources: number[]
-  output_package_id: string
-  auto_apply: boolean
-  force: boolean
-}
-
 type PendingMultiSource = {
   kind: "source" | "create"
   sourceIds: number[]
@@ -113,12 +104,13 @@ function rowSignature(row: PatchRow): string {
 
 export function PatchesPage() {
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const appIdParam = searchParams.get("app_id")
   const requestedAppId = appIdParam ? Number(appIdParam) : null
   const [apps, setApps] = useState<AppItem[]>([])
   const [sources, setSources] = useState<PatchSource[]>([])
   const [profiles, setProfiles] = useState<ProfileItem[]>([])
+  const [selectedAppId, setSelectedAppId] = useState<number | null>(requestedAppId)
   const [selectedProfileId, setSelectedProfileId] = useState<number | null>(null)
   const [profile, setProfile] = useState<ProfileItem | null>(null)
   const [options, setOptions] = useState<OptionsBundle[]>([])
@@ -134,24 +126,19 @@ export function PatchesPage() {
   const [profileLoading, setProfileLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [building, setBuilding] = useState(false)
-  const [createOpen, setCreateOpen] = useState(false)
-  const [createSaving, setCreateSaving] = useState(false)
-  const [profileForm, setProfileForm] = useState<ProfileForm>({
-    app_id: "",
-    name: "default",
-    sources: [],
-    output_package_id: "",
-    auto_apply: false,
-    force: false,
-  })
+  const [appConfigError, setAppConfigError] = useState<string | null>(null)
   const [pendingMulti, setPendingMulti] = useState<PendingMultiSource | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
   const [baseError, setBaseError] = useState<string | null>(null)
-  const [pendingProfileImpact, setPendingProfileImpact] = useState<number | null | undefined>(undefined)
-  const [editProfile, setEditProfile] = useState<{ name: string; output_package_id: string } | null>(null)
+  const [pendingChange, setPendingChange] = useState<{ kind: "app" | "profile"; id: number | null } | null>(null)
+  const [editProfile, setEditProfile] = useState<{
+    name: string
+    output_package_id: string
+    auto_apply: boolean
+    force: boolean
+  } | null>(null)
   const [deleteProfileOpen, setDeleteProfileOpen] = useState(false)
   const [deletingProfile, setDeletingProfile] = useState(false)
-  const [creatingDefault, setCreatingDefault] = useState(false)
 
   async function loadBase() {
     const [appsResult, sourcesResult, profilesResult] = await Promise.allSettled([
@@ -163,19 +150,13 @@ export function PatchesPage() {
     if (sourcesResult.status === "fulfilled") setSources(sourcesResult.value)
     if (profilesResult.status === "fulfilled") {
       setProfiles(profilesResult.value)
-      if (requestedAppId) {
-        const match = profilesResult.value.find((item) => item.app_id === requestedAppId)
-        setSelectedProfileId(match?.id ?? null)
-      } else {
-        setSelectedProfileId((current) => current ?? profilesResult.value[0]?.id ?? null)
-      }
     }
     const failures = [appsResult, sourcesResult, profilesResult].filter(
       (result) => result.status === "rejected",
     )
     if (failures.length) {
       const first = failures[0] as PromiseRejectedResult
-      setBaseError(first.reason instanceof Error ? first.reason.message : "プロファイル情報の一部を取得できませんでした")
+      setBaseError(first.reason instanceof Error ? first.reason.message : "パッチ設定情報の一部を取得できませんでした")
     } else {
       setBaseError(null)
     }
@@ -185,6 +166,68 @@ export function PatchesPage() {
   useEffect(() => {
     void loadBase()
   }, [requestedAppId])
+
+  useEffect(() => {
+    if (requestedAppId) setSelectedAppId(requestedAppId)
+  }, [requestedAppId])
+
+  useEffect(() => {
+    if (!selectedAppId) {
+      setProfile(null)
+      setPatchRows({})
+      setBaselineRows({})
+      setOptions([])
+      setSelectedSources([])
+      setSelectedProfileId(null)
+      setAppConfigError(null)
+      setProfileLoading(false)
+      return
+    }
+    let active = true
+    setSelectedProfileId(null)
+    setProfile(null)
+    setPatchRows({})
+    setBaselineRows({})
+    setOptions([])
+    setSelectedSources([])
+    setProfileLoading(true)
+    setAppConfigError(null)
+    void api.apps
+      .ensureProfile(selectedAppId)
+      .then(async (ensured) => {
+        if (!active) return
+        let activeProfile = ensured
+        const enabledSourceIds = asNumberArray(
+          activeProfile.enabled_sources ?? activeProfile.enabled_sources_json,
+        )
+        if (!enabledSourceIds.length) {
+          const sourceList = await api.sources.list()
+          const firstEnabled = sourceList.find((source) => source.enabled)
+          if (!firstEnabled) {
+            throw new ApiError(400, "先にパッチソースを追加・有効化してください")
+          }
+          activeProfile = await api.profiles.update(activeProfile.id, {
+            enabled_sources: [firstEnabled.id],
+            acknowledged_multi_source: false,
+          })
+        }
+        setSelectedProfileId(activeProfile.id)
+        const list = await api.profiles.list(selectedAppId)
+        if (active) setProfiles(list)
+      })
+      .catch((error) => {
+        if (!active) return
+        const message =
+          error instanceof ApiError
+            ? error.message
+            : "アプリのパッチ設定を準備できませんでした"
+        setAppConfigError(message)
+        setProfileLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [selectedAppId])
 
   useEffect(() => {
     if (!selectedProfileId) {
@@ -200,7 +243,7 @@ export function PatchesPage() {
     void loadProfile(selectedProfileId)
       .catch((error) => {
         if (!active) return
-        toast.error(error instanceof ApiError ? error.message : "プロファイルを読み込めませんでした")
+        toast.error(error instanceof ApiError ? error.message : "パッチ設定を読み込めませんでした")
       })
       .finally(() => {
         if (active) setProfileLoading(false)
@@ -348,95 +391,6 @@ export function PatchesPage() {
     if (current) setProfile(current)
   }
 
-  function openCreateDialog(appId?: number) {
-    const firstApp = appId ? apps.find((item) => item.id === appId) : apps[0]
-    const firstSources = sources.filter((source) => source.enabled).slice(0, 1).map((source) => source.id)
-    setProfileForm({
-      app_id: String(firstApp?.id ?? ""),
-      name: "default",
-      sources: firstSources,
-      output_package_id: firstApp ? `${firstApp.package_name}.patched` : "",
-      auto_apply: false,
-      force: false,
-    })
-    setCreateOpen(true)
-  }
-
-  async function createDefaultProfileForApp(appId: number) {
-    const app = apps.find((item) => item.id === appId)
-    if (!app) {
-      toast.error("対象アプリが見つかりません")
-      return
-    }
-    const enabledSource = sources.find((source) => source.enabled)
-    if (!enabledSource) {
-      toast.error("先にパッチソースを追加・有効化してください")
-      return
-    }
-    setCreatingDefault(true)
-    try {
-      const created = await api.profiles.create({
-        app_id: appId,
-        name: "default",
-        enabled_sources: [enabledSource.id],
-        acknowledged_multi_source: false,
-        output_package_id: `${app.package_name}.patched`,
-        auto_apply: false,
-        force: false,
-      })
-      toast.success("デフォルトプロファイルを作成しました")
-      const list = await api.profiles.list()
-      setProfiles(list)
-      setSelectedProfileId(created.id)
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "プロファイルを作成できませんでした")
-    } finally {
-      setCreatingDefault(false)
-    }
-  }
-
-  async function handleCreateSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!profileForm.app_id) {
-      toast.error("対象アプリを選択してください")
-      return
-    }
-    if (!profileForm.sources.length) {
-      toast.error("有効なパッチソースを 1 つ以上選択してください")
-      return
-    }
-    if (profileForm.sources.length > 1) {
-      setPendingMulti({ kind: "create", sourceIds: profileForm.sources })
-      return
-    }
-    await createProfile(profileForm.sources, false)
-  }
-
-  async function createProfile(sourceIds: number[], acknowledged: boolean) {
-    setCreateSaving(true)
-    try {
-      const created = await api.profiles.create({
-        app_id: Number(profileForm.app_id),
-        name: profileForm.name.trim() || "default",
-        enabled_sources: sourceIds,
-        acknowledged_multi_source: acknowledged,
-        output_package_id: profileForm.output_package_id.trim(),
-        auto_apply: profileForm.auto_apply,
-        force: profileForm.force,
-      })
-      toast.success("プロファイルを作成しました")
-      setCreateOpen(false)
-      setPendingMulti(null)
-      const list = await api.profiles.list()
-      setProfiles(list)
-      setSelectedProfileId(created.id)
-    } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "プロファイルを作成できませんでした")
-    } finally {
-      setCreateSaving(false)
-    }
-  }
-
   async function applySources(sourceIds: number[], acknowledged: boolean) {
     if (!profile) return
     setSaving(true)
@@ -447,11 +401,7 @@ export function PatchesPage() {
       })
       setPendingMulti(null)
       toast.success("使用ソースを更新しました")
-      if (pendingMulti?.kind === "create") {
-        await createProfile(sourceIds, acknowledged)
-      } else {
-        await reloadCurrentProfile()
-      }
+      await reloadCurrentProfile()
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "ソースを更新できませんでした")
     } finally {
@@ -462,7 +412,7 @@ export function PatchesPage() {
   function toggleSource(sourceId: number, checked: boolean) {
     if (!profile) return
     if (!checked && selectedSources.length === 1) {
-      toast.error("プロファイルには最低 1 つのパッチソースが必要です")
+      toast.error("パッチ設定には最低 1 つのパッチソースが必要です")
       return
     }
     const next = checked
@@ -478,11 +428,7 @@ export function PatchesPage() {
 
   async function confirmMultiSource() {
     if (!pendingMulti) return
-    if (pendingMulti.kind === "create") {
-      await createProfile(pendingMulti.sourceIds, true)
-    } else {
-      await applySources(pendingMulti.sourceIds, true)
-    }
+    await applySources(pendingMulti.sourceIds, true)
   }
 
   function updateRow(sourceId: number, name: string, patch: Partial<PatchRow>) {
@@ -584,21 +530,6 @@ export function PatchesPage() {
     }
   }
 
-  async function toggleAutoApply(checked: boolean) {
-    if (!profile) return
-    setProfile({ ...profile, auto_apply: checked })
-    try {
-      await api.profiles.update(profile.id, { auto_apply: checked })
-      setProfiles((current) =>
-        current.map((item) => (item.id === profile.id ? { ...item, auto_apply: checked } : item)),
-      )
-      toast.success(checked ? "自動適用を有効にしました" : "自動適用を無効にしました")
-    } catch (err) {
-      setProfile({ ...profile, auto_apply: !checked })
-      toast.error(err instanceof ApiError ? err.message : "自動適用を更新できませんでした")
-    }
-  }
-
   async function saveProfileSettings(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!profile || !editProfile) return
@@ -607,13 +538,15 @@ export function PatchesPage() {
       await api.profiles.update(profile.id, {
         name: editProfile.name.trim() || profile.name,
         output_package_id: editProfile.output_package_id.trim() || null,
+        auto_apply: editProfile.auto_apply,
+        force: editProfile.force,
       })
-      toast.success("プロファイル設定を更新しました")
+      toast.success("詳細設定を更新しました")
       setEditProfile(null)
       await updateProfileInList(profile.id)
       await loadProfile(profile.id)
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "プロファイル設定を更新できませんでした")
+      toast.error(err instanceof ApiError ? err.message : "詳細設定を更新できませんでした")
     } finally {
       setSaving(false)
     }
@@ -624,14 +557,15 @@ export function PatchesPage() {
     setDeletingProfile(true)
     try {
       await api.profiles.delete(profile.id)
-      toast.success("プロファイルを削除しました")
+      toast.success("設定を削除しました")
       setDeleteProfileOpen(false)
       const list = await api.profiles.list()
       setProfiles(list)
-      setSelectedProfileId(list[0]?.id ?? null)
+      const remaining = list.filter((item) => item.app_id === selectedAppId)
+      setSelectedProfileId(remaining[0]?.id ?? null)
       setProfile(null)
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "プロファイルを削除できませんでした")
+      toast.error(err instanceof ApiError ? err.message : "設定を削除できませんでした")
     } finally {
       setDeletingProfile(false)
     }
@@ -702,34 +636,65 @@ export function PatchesPage() {
     })
   }
 
-  function requestProfileChange(nextId: number | null) {
+  function selectApp(nextId: number | null) {
+    setSelectedAppId(nextId)
+    setSelectedProfileId(null)
+    setProfile(null)
+    const nextParams = new URLSearchParams(searchParams)
+    if (nextId) nextParams.set("app_id", String(nextId))
+    else nextParams.delete("app_id")
+    setSearchParams(nextParams, { replace: true })
+  }
+
+  function requestAppChange(nextId: number | null) {
     if (isDirty) {
-      setPendingProfileImpact(nextId)
+      setPendingChange({ kind: "app", id: nextId })
+      return
+    }
+    selectApp(nextId)
+  }
+
+  function requestProfileSwitch(nextId: number) {
+    if (nextId === selectedProfileId) return
+    if (isDirty) {
+      setPendingChange({ kind: "profile", id: nextId })
       return
     }
     setSelectedProfileId(nextId)
   }
 
-  const selectedProfile = profiles.find((item) => item.id === selectedProfileId) ?? profile
+  const selectedApp = apps.find((item) => item.id === selectedAppId)
   const appForProfile = apps.find((item) => item.id === profile?.app_id)
-  const queryApp = requestedAppId ? apps.find((item) => item.id === requestedAppId) : undefined
-  const packageForProfile = appForProfile?.package_name ?? profile?.package_name ?? "package"
+  const packageForProfile = selectedApp?.package_name ?? appForProfile?.package_name ?? profile?.package_name ?? "package"
+  const profilesForApp = profiles.filter((item) => item.app_id === selectedAppId)
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Expert mode"
-        title="パッチ"
-        description="有効なソースを複数選択し、ソース別タブでデフォルト選択を確認しながらパッチとオプションを調整します。"
+        eyebrow="Patch setup"
+        title="パッチ設定"
+        description="アプリを選んで、当てるパッチを調整してビルドします。"
         actions={
           <>
-            <Button variant="outline" onClick={() => openCreateDialog()}>
-              <PlusIcon />
-              新規プロファイル
+            <Button
+              variant="outline"
+              onClick={() =>
+                profile &&
+                setEditProfile({
+                  name: profile.name,
+                  output_package_id: profile.output_package_id ?? "",
+                  auto_apply: profile.auto_apply,
+                  force: profile.force,
+                })
+              }
+              disabled={!profile}
+            >
+              <Settings2Icon />
+              詳細設定
             </Button>
             <Button variant="outline" onClick={() => void saveOptions()} disabled={!profile || saving}>
               {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
-              選択を保存
+              設定だけ保存
             </Button>
             <Button onClick={() => void saveAndBuild()} disabled={!profile || building || saving}>
               {building || saving ? <Loader2Icon className="animate-spin" /> : <HammerIcon />}
@@ -768,44 +733,52 @@ export function PatchesPage() {
         <CardContent className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div className="flex flex-1 flex-col gap-3 sm:flex-row">
             <div className="w-full space-y-2 sm:max-w-sm">
-              <Label>プロファイル</Label>
+              <Label>アプリを選ぶ</Label>
               <Select
-                value={selectedProfileId ? String(selectedProfileId) : ""}
-                onValueChange={(value) => requestProfileChange(value ? Number(value) : null)}
+                value={selectedAppId ? String(selectedAppId) : ""}
+                onValueChange={(value) => requestAppChange(value ? Number(value) : null)}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue>
                     {(value) => {
-                      const item = profiles.find((candidate) => String(candidate.id) === String(value))
-                      if (!item) return "プロファイルを選択"
-                      const app = apps.find((candidate) => candidate.id === item.app_id)
-                      return `${item.name} — ${app?.display_name || app?.package_name || `app #${item.app_id}`}`
+                      const item = apps.find((candidate) => String(candidate.id) === String(value))
+                      return item ? (item.display_name || item.package_name) : "アプリを選択"
                     }}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  {profiles.map((item) => {
-                    const app = apps.find((candidate) => candidate.id === item.app_id)
-                    return (
-                      <SelectItem key={item.id} value={String(item.id)}>
-                        {item.name} — {app?.display_name || app?.package_name || `app #${item.app_id}`}
-                      </SelectItem>
-                    )
-                  })}
+                  {apps.map((item) => (
+                    <SelectItem key={item.id} value={String(item.id)}>
+                      {item.display_name || item.package_name}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
+              {!apps.length ? (
+                <p className="text-xs text-muted-foreground">
+                  アプリが未登録です。
+                  <Link className="ml-1 underline" to="/apps">Apps で追加</Link>
+                </p>
+              ) : null}
             </div>
-            {selectedProfile ? (
+            {selectedApp ? (
               <div className="flex flex-1 flex-wrap items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2">
                 <Badge variant="outline" className="font-mono text-[10px]">
-                  {packageForProfile ?? selectedProfile.app_id}
+                  {packageForProfile}
                 </Badge>
-                <Badge variant="secondary" className="font-mono text-[10px]">
-                  {selectedProfile.output_package_id || "same package id"}
-                </Badge>
+                {profile ? (
+                  <Badge variant="secondary" className="font-mono text-[10px]">
+                    {profile.output_package_id || "same package id"}
+                  </Badge>
+                ) : null}
                 <span className="text-xs text-muted-foreground">
                   {selectedSources.length} sources / {enabledCount} patches ON
                 </span>
+                {profile?.auto_apply ? (
+                  <Badge variant="outline" className="border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+                    自動適用
+                  </Badge>
+                ) : null}
                 {isDirty ? (
                   <Badge className="border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-200" variant="outline">
                     <AlertTriangleIcon className="size-3" />
@@ -815,65 +788,44 @@ export function PatchesPage() {
               </div>
             ) : null}
           </div>
-          {profile ? (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2">
-              <label className="flex items-center gap-2 text-xs">
-                <Switch checked={profile.auto_apply} onCheckedChange={(checked) => void toggleAutoApply(checked)} />
-                自動適用
-              </label>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setEditProfile({ name: profile.name, output_package_id: profile.output_package_id ?? "" })}
-              >
-                <Settings2Icon />
-                プロファイル設定
-              </Button>
-              <Button variant="ghost" size="icon-sm" title="プロファイルを削除" onClick={() => setDeleteProfileOpen(true)}>
-                <Trash2Icon />
-              </Button>
-            </div>
-          ) : null}
         </CardContent>
       </Card>
 
       {loading ? (
         <LoadingBlock />
-      ) : requestedAppId && queryApp && !profile ? (
+      ) : !apps.length ? (
         <EmptyState
-          icon={SparklesIcon}
-          title={`${queryApp.display_name || queryApp.package_name} のプロファイルがありません`}
-          description={
-            sources.some((source) => source.enabled)
-              ? "ワンクリックでデフォルトプロファイルを作成し、パッチ一覧を開けます。"
-              : "先にパッチソースを追加・有効化してください。"
-          }
+          icon={PackageIcon}
+          title="アプリが登録されていません"
+          description="先にパッチソースを追加し、アプリを登録してください。"
+          action={<Button render={<Link to="/apps" />}>アプリを追加</Button>}
+        />
+      ) : !selectedAppId ? (
+        <EmptyState
+          icon={PackageIcon}
+          title="アプリを選んでください"
+          description="上の「アプリを選ぶ」からパッチを当てたいアプリを選択します。"
+        />
+      ) : appConfigError ? (
+        <EmptyState
+          icon={AlertTriangleIcon}
+          title="パッチ設定を準備できません"
+          description={appConfigError}
           action={
-            sources.some((source) => source.enabled) ? (
-              <Button onClick={() => void createDefaultProfileForApp(requestedAppId)} disabled={creatingDefault}>
-                {creatingDefault ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
-                デフォルトプロファイルを作成
-              </Button>
-            ) : (
-              <Button variant="outline" render={<Link to="/sources" />}>パッチソースを開く</Button>
-            )
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button variant="outline" render={<Link to="/sources" />}>パッチソースを確認</Button>
+              <Button variant="outline" render={<Link to="/apps" />}>アプリ設定を確認</Button>
+            </div>
           }
         />
-      ) : profiles.length === 0 ? (
-        <EmptyState
-          icon={SlidersHorizontalIcon}
-          title="プロファイルがありません"
-          description="アプリを選び、使用するパッチソースを登録してプロファイルを作成してください。"
-          action={<Button onClick={() => openCreateDialog()}><PlusIcon />プロファイルを作成</Button>}
-        />
+      ) : profileLoading ? (
+        <LoadingBlock label="パッチ一覧を準備中..." />
       ) : !profile ? (
         <EmptyState
           icon={SlidersHorizontalIcon}
-          title="プロファイルを選択してください"
-          description="登録済みプロファイルを選択すると、デフォルト選択とオプションが読み込まれます。"
+          title="パッチ設定を準備しています"
+          description="しばらく待つか、アプリを選び直してください。"
         />
-      ) : profileLoading ? (
-        <LoadingBlock label="プロファイルを読み込み中..." />
       ) : (
         <>
           <div className="grid gap-6 xl:grid-cols-[300px_1fr]">
@@ -934,28 +886,6 @@ export function PatchesPage() {
                     現在の選択ソース間に同名パッチの重複はありません。
                   </div>
                 )}
-                {profile ? (
-                  <div className="rounded-lg border border-red-500/20 bg-red-500/8 px-3 py-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-medium text-red-800 dark:text-red-200">force（互換性チェックをスキップ）</span>
-                      <Switch
-                        checked={profile.force}
-                        onCheckedChange={async (checked) => {
-                          try {
-                            await api.profiles.update(profile.id, { force: checked })
-                            setProfile({ ...profile, force: checked })
-                            toast.success(checked ? "force を有効にしました" : "force を無効にしました")
-                          } catch (err) {
-                            toast.error(err instanceof ApiError ? err.message : "force を更新できませんでした")
-                          }
-                        }}
-                      />
-                    </div>
-                    <p className="mt-1 text-[11px] leading-5 text-red-700/80 dark:text-red-300/80">
-                      通常は無効のままにしてください。対象バージョン外でもパッチを強制適用するため、失敗や破損の原因になります。
-                    </p>
-                  </div>
-                ) : null}
               </CardContent>
             </Card>
 
@@ -1160,116 +1090,6 @@ export function PatchesPage() {
         </>
       )}
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>プロファイルを作成</DialogTitle>
-            <DialogDescription>
-              アプリと使用ソースを選択します。複数ソースは競合警告の承認が必要です。
-            </DialogDescription>
-          </DialogHeader>
-          <form className="space-y-4" onSubmit={handleCreateSubmit}>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label>対象アプリ</Label>
-                <Select
-                  value={profileForm.app_id}
-                  onValueChange={(value) => {
-                    const app = apps.find((item) => String(item.id) === value)
-                    setProfileForm({
-                      ...profileForm,
-                      app_id: value ?? "",
-                      output_package_id: app ? `${app.package_name}.patched` : profileForm.output_package_id,
-                    })
-                  }}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue>
-                      {(value) => {
-                        const app = apps.find((item) => String(item.id) === String(value))
-                        return app ? (app.display_name || app.package_name) : "アプリを選択"
-                      }}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    {apps.map((app) => (
-                      <SelectItem key={app.id} value={String(app.id)}>
-                        {app.display_name || app.package_name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="profile-name">プロファイル名</Label>
-                <Input
-                  id="profile-name"
-                  value={profileForm.name}
-                  onChange={(event) => setProfileForm({ ...profileForm, name: event.target.value })}
-                />
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label>使用ソース</Label>
-              <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg border p-2">
-                {sources.filter((source) => source.enabled).map((source) => (
-                  <label key={source.id} className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 hover:bg-muted/40">
-                    <Checkbox
-                      checked={profileForm.sources.includes(source.id)}
-                      onCheckedChange={(checked) =>
-                        setProfileForm({
-                          ...profileForm,
-                          sources: checked
-                            ? [...new Set([...profileForm.sources, source.id])]
-                            : profileForm.sources.filter((id) => id !== source.id),
-                        })
-                      }
-                    />
-                    <span className="flex-1 truncate text-sm">{source.name || `source #${source.id}`}</span>
-                    <Badge variant="outline" className="text-[10px]">{source.channel}</Badge>
-                  </label>
-                ))}
-                {!sources.filter((source) => source.enabled).length ? (
-                  <p className="px-2 py-3 text-xs text-muted-foreground">有効なソースがありません。</p>
-                ) : null}
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="output-package">出力パッケージ ID</Label>
-              <Input
-                id="output-package"
-                className="font-mono"
-                value={profileForm.output_package_id}
-                onChange={(event) => setProfileForm({ ...profileForm, output_package_id: event.target.value })}
-              />
-              <p className="text-xs text-muted-foreground">元と別 ID にすると既存アプリと共存できます（署名不一致の回避）。</p>
-            </div>
-            <div className="rounded-lg border bg-muted/20 px-4 py-3">
-              <label className="flex items-center gap-2 text-sm">
-                <Switch checked={profileForm.auto_apply} onCheckedChange={(checked) => setProfileForm({ ...profileForm, auto_apply: checked })} />
-                自動適用
-              </label>
-              <div className="mt-3 rounded-lg border border-red-500/20 bg-red-500/8 px-3 py-2">
-                <label className="flex items-center justify-between gap-2 text-sm">
-                  <span className="font-medium text-red-800 dark:text-red-200">force（非推奨）</span>
-                  <Switch checked={profileForm.force} onCheckedChange={(checked) => setProfileForm({ ...profileForm, force: checked })} />
-                </label>
-                <p className="mt-1 text-[11px] leading-5 text-red-700/80 dark:text-red-300/80">
-                  互換性チェックをスキップして最新版へ強制適用します。通常は無効のままにしてください。
-                </p>
-              </div>
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>キャンセル</Button>
-              <Button type="submit" disabled={createSaving}>
-                {createSaving ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
-                作成
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
       <AlertDialog open={Boolean(pendingMulti)} onOpenChange={(open) => { if (!open) setPendingMulti(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -1284,8 +1104,8 @@ export function PatchesPage() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>戻る</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void confirmMultiSource()} disabled={saving || createSaving}>
-              {saving || createSaving ? <Loader2Icon className="animate-spin" /> : null}
+            <AlertDialogAction onClick={() => void confirmMultiSource()} disabled={saving}>
+              {saving ? <Loader2Icon className="animate-spin" /> : null}
               承認して続行
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -1317,21 +1137,12 @@ export function PatchesPage() {
       <Dialog open={Boolean(editProfile)} onOpenChange={(open) => { if (!open) setEditProfile(null) }}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>プロファイル設定</DialogTitle>
-            <DialogDescription>表示名と出力パッケージ ID を変更します。</DialogDescription>
+            <DialogTitle>詳細設定</DialogTitle>
+            <DialogDescription>
+              出力パッケージ ID、自動適用、初期化、このアプリの複数設定を管理します。
+            </DialogDescription>
           </DialogHeader>
           <form className="space-y-4" onSubmit={saveProfileSettings}>
-            <div className="space-y-2">
-              <Label htmlFor="edit-profile-name">プロファイル名</Label>
-              <Input
-                id="edit-profile-name"
-                value={editProfile?.name ?? ""}
-                onChange={(event) =>
-                  setEditProfile((current) => current ? { ...current, name: event.target.value } : current)
-                }
-                required
-              />
-            </div>
             <div className="space-y-2">
               <Label htmlFor="edit-output-package">出力パッケージ ID</Label>
               <Input
@@ -1346,6 +1157,83 @@ export function PatchesPage() {
               />
               <p className="text-xs text-muted-foreground">元アプリと別 ID にすると共存できます。空欄で元と同じパッケージ ID になります。</p>
             </div>
+
+            <div className="rounded-lg border bg-muted/20 px-3 py-2">
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>
+                  <span className="block font-medium">自動適用</span>
+                  <span className="text-xs text-muted-foreground">パッチ更新を検知したら自動でビルド・公開します。</span>
+                </span>
+                <Switch
+                  checked={Boolean(editProfile?.auto_apply)}
+                  onCheckedChange={(checked) =>
+                    setEditProfile((current) => current ? { ...current, auto_apply: checked } : current)
+                  }
+                />
+              </label>
+            </div>
+
+            <div className="rounded-lg border border-red-500/20 bg-red-500/8 px-3 py-2">
+              <label className="flex items-center justify-between gap-3 text-sm">
+                <span>
+                  <span className="block font-medium text-red-800 dark:text-red-200">force（非推奨）</span>
+                  <span className="text-[11px] leading-5 text-red-700/80 dark:text-red-300/80">
+                    互換性チェックをスキップして最新版へ強制適用します。通常は無効にしてください。
+                  </span>
+                </span>
+                <Switch
+                  checked={Boolean(editProfile?.force)}
+                  onCheckedChange={(checked) =>
+                    setEditProfile((current) => current ? { ...current, force: checked } : current)
+                  }
+                />
+              </label>
+            </div>
+
+            {profilesForApp.length > 1 ? (
+              <div className="space-y-2 rounded-lg border bg-muted/20 px-3 py-3">
+                <Label>このアプリの設定</Label>
+                <div className="flex gap-2">
+                  <Select
+                    value={selectedProfileId ? String(selectedProfileId) : ""}
+                    onValueChange={(value) => {
+                      if (!value) return
+                      setEditProfile(null)
+                      requestProfileSwitch(Number(value))
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {(value) => {
+                          const item = profilesForApp.find((candidate) => String(candidate.id) === String(value))
+                          return item ? item.name : "設定を選択"
+                        }}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {profilesForApp.map((item) => (
+                        <SelectItem key={item.id} value={String(item.id)}>{item.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <p className="text-xs text-muted-foreground">別の設定を選ぶと、その設定のパッチ一覧に切り替わります。</p>
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="outline" onClick={() => setResetOpen(true)}>
+                <RotateCcwIcon />
+                デフォルトに戻す
+              </Button>
+              {profilesForApp.length > 1 ? (
+                <Button type="button" variant="destructive" onClick={() => setDeleteProfileOpen(true)}>
+                  <Trash2Icon />
+                  この設定を削除
+                </Button>
+              ) : null}
+            </div>
+
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setEditProfile(null)}>キャンセル</Button>
               <Button type="submit" disabled={saving}>
@@ -1358,8 +1246,8 @@ export function PatchesPage() {
       </Dialog>
 
       <AlertDialog
-        open={pendingProfileImpact !== undefined}
-        onOpenChange={(open) => { if (!open) setPendingProfileImpact(undefined) }}
+        open={Boolean(pendingChange)}
+        onOpenChange={(open) => { if (!open) setPendingChange(null) }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -1368,15 +1256,20 @@ export function PatchesPage() {
             </AlertDialogMedia>
             <AlertDialogTitle>未保存の変更があります</AlertDialogTitle>
             <AlertDialogDescription>
-              プロファイルを切り替えると、現在の {dirtyCount} 件の未保存変更は失われます。破棄して切り替えますか？
+              {pendingChange?.kind === "app"
+                ? "別のアプリに切り替えると"
+                : "別の設定に切り替えると"}
+              現在の {dirtyCount} 件の未保存変更は失われます。破棄して切り替えますか？
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>戻る</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
-                setSelectedProfileId(pendingProfileImpact ?? null)
-                setPendingProfileImpact(undefined)
+                if (!pendingChange) return
+                if (pendingChange.kind === "app") selectApp(pendingChange.id)
+                else if (pendingChange.id) setSelectedProfileId(pendingChange.id)
+                setPendingChange(null)
               }}
             >
               破棄して切り替え
@@ -1391,9 +1284,9 @@ export function PatchesPage() {
             <AlertDialogMedia className="bg-red-500/10 text-red-600">
               <Trash2Icon />
             </AlertDialogMedia>
-            <AlertDialogTitle>プロファイルを削除</AlertDialogTitle>
+            <AlertDialogTitle>この設定を削除</AlertDialogTitle>
             <AlertDialogDescription>
-              {profile?.name ?? "このプロファイル"} と関連するビルド履歴を削除します。この操作は取り消せません。
+              現在の設定と関連するビルド履歴を削除します。この操作は取り消せません。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

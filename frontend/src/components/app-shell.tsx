@@ -21,9 +21,9 @@ const navigation = [
   { to: "/", label: "ダッシュボード", icon: LayoutDashboardIcon, end: true },
   { to: "/sources", label: "パッチソース", icon: GitBranchIcon },
   { to: "/apps", label: "アプリ", icon: PackageIcon },
-  { to: "/patches", label: "パッチ", icon: SlidersHorizontalIcon },
-  { to: "/builds", label: "ビルド", icon: HammerIcon },
-  { to: "/repository", label: "リポジトリ", icon: ServerIcon },
+  { to: "/patches", label: "パッチ設定", icon: SlidersHorizontalIcon },
+  { to: "/builds", label: "ビルド履歴", icon: HammerIcon },
+  { to: "/repository", label: "F-Droid 配布", icon: ServerIcon },
   { to: "/settings", label: "設定", icon: SettingsIcon },
 ]
 

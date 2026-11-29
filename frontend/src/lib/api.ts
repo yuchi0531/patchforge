@@ -371,6 +371,62 @@ export const api = {
       request<ResolveVersionsResponse>(`/apps/${id}/resolve-versions`, { method: "POST" }),
     verifyCert: (id: number) =>
       request<MessageResponse>(`/apps/${id}/verify-cert`, { method: "POST" }),
+    ensureProfile: async (appId: number): Promise<ProfileItem> => {
+      const withSource = async (candidate: ProfileItem): Promise<ProfileItem> => {
+        const rawSources = candidate.enabled_sources ?? candidate.enabled_sources_json
+        const enabled = Array.isArray(rawSources)
+          ? rawSources.map((value) => Number(value)).filter((value) => Number.isFinite(value))
+          : []
+        if (enabled.length) return candidate
+        const sources = await api.sources.list()
+        const source = sources.find((item) => item.enabled)
+        if (!source) {
+          throw new ApiError(400, "先にパッチソースを追加・有効化してください")
+        }
+        return api.profiles.update(candidate.id, {
+          enabled_sources: [source.id],
+          acknowledged_multi_source: false,
+        })
+      }
+
+      let response: unknown = null
+      try {
+        response = await request<unknown>(`/apps/${appId}/ensure-profile`, { method: "POST" })
+      } catch (error) {
+        if (!(error instanceof ApiError && (error.status === 404 || error.status === 405))) {
+          throw error
+        }
+      }
+      if (isRecord(response)) {
+        if (isRecord(response.profile)) {
+          return withSource(response.profile as unknown as ProfileItem)
+        }
+        if (typeof response.id === "number") {
+          return withSource(response as unknown as ProfileItem)
+        }
+        const profileId = response.profile_id
+        if (typeof profileId === "number") {
+          return withSource(await api.profiles.get(profileId))
+        }
+      }
+      const existing = await api.profiles.list(appId)
+      if (existing.length) return withSource(existing[0])
+      const app = await api.apps.get(appId)
+      const sources = await api.sources.list()
+      const source = sources.find((item) => item.enabled)
+      if (!source) {
+        throw new ApiError(400, "先にパッチソースを追加・有効化してください")
+      }
+      return api.profiles.create({
+        app_id: appId,
+        name: "default",
+        enabled_sources: [source.id],
+        acknowledged_multi_source: false,
+        output_package_id: `${app.package_name}.patched`,
+        auto_apply: false,
+        force: false,
+      })
+    },
     delete: (id: number) =>
       request<MessageResponse>(`/apps/${id}`, { method: "DELETE" }),
   },

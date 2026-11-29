@@ -157,10 +157,10 @@ export function DashboardPage() {
     : ""
   const localhostWarning = isLocalhostUrl(repoBase)
   const setupSteps = [
-    { label: "1. ソース追加", detail: "GitHub / manifest URL を登録", done: sourceCount > 0, to: "/sources" },
-    { label: "2. アプリ登録", detail: "カタログから選択", done: apps.length > 0, to: "/apps" },
-    { label: "3. パッチ選択 & ビルド", detail: "プロファイルを保存して実行", done: builds.length > 0, to: "/patches" },
-    { label: "4. F-Droid 登録", detail: "fingerprint 付き URL を配布", done: Boolean(fingerprint && repo?.initialized), to: "/repository" },
+    { label: "1. ソースを追加", detail: "GitHub / manifest URL を登録", done: sourceCount > 0, to: "/sources" },
+    { label: "2. アプリを選ぶ", detail: "カタログからワンクリック登録", done: apps.length > 0, to: "/apps" },
+    { label: "3. パッチ調整 & ビルド", detail: "ON/OFF を調整して実行", done: builds.length > 0, to: "/patches" },
+    { label: "4. F-Droid で QR スキャン", detail: "配布 URL をクライアントに追加", done: Boolean(fingerprint && repo?.initialized), to: "/repository" },
   ]
   const setupComplete = setupSteps.every((step) => step.done)
 
@@ -299,7 +299,7 @@ export function DashboardPage() {
               <EmptyState
                 icon={ActivityIcon}
                 title="ビルド履歴がありません"
-                description="プロファイルを保存し、パッチ画面から最初のビルドを実行してください。"
+                description="アプリを選び、パッチ設定から最初のビルドを実行してください。"
               />
             ) : (
               <Table>
@@ -414,7 +414,7 @@ export function DashboardPage() {
         <CardContent className="px-0 pb-0">
           {scheduledBuilds.length === 0 ? (
             <div className="px-4 pb-5 text-sm text-muted-foreground">
-              自動適用はまだありません。監視対象アプリと auto_apply プロファイルを有効にすると、差分検知時にここへ記録されます。
+              自動適用はまだありません。監視対象アプリの自動適用を有効にすると、差分検知時にここへ記録されます。
             </div>
           ) : (
             <Table>

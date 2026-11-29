@@ -13,12 +13,14 @@ upload is a rescue path, not the default (SPEC §2.2 / §5-6).
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Query
 from sqlmodel import Session, delete, func, select
 
 from app.api.deps import SessionDep, SettingsDep, conflict, http_error, not_found
+from app.api.profiles import build_default_options, profile_read, write_options
 from app.core.bridge import call
 from app.models.schemas import (
     AppCatalogEntry,
@@ -28,6 +30,7 @@ from app.models.schemas import (
     AppRead,
     AppUpdate,
     MessageResponse,
+    ProfileRead,
     ResolvedVersion,
     ResolveVersionsResponse,
     dump_json,
@@ -47,6 +50,10 @@ from app.models.tables import (
 )
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
+logger = logging.getLogger("patchforge.apps")
+
+DEFAULT_PROFILE_NAME = "Default"
+"""Name of the auto-created profile so the UI can jump straight to patches/build."""
 
 
 KNOWN_DISPLAY_NAMES = {
@@ -235,8 +242,82 @@ def _profile_count(session: Session, app_id: int) -> int:
     return int(session.exec(select(func.count(Profile.id)).where(Profile.app_id == app_id)).one())
 
 
+def _first_source_for_package(session: Session, package_name: str) -> PatchSource | None:
+    """First enabled source whose latest bundle carries patches for the package."""
+    for source, bundle in _latest_source_pairs(session):
+        patch_count = session.exec(
+            select(func.count(PatchCatalog.id))
+            .where(PatchCatalog.bundle_id == bundle.id)
+            .where(PatchCatalog.package_name.in_([package_name, "*"]))  # type: ignore[attr-defined]
+        ).one()
+        if int(patch_count):
+            return source
+    return None
+
+
+def _default_profile(session: Session, app_id: int) -> Profile | None:
+    """The auto-created "Default" profile, else the app's oldest profile."""
+    named = session.exec(
+        select(Profile)
+        .where(Profile.app_id == app_id)
+        .where(Profile.name == DEFAULT_PROFILE_NAME)
+        .order_by(Profile.id)  # type: ignore[arg-type]
+    ).first()
+    if named is not None:
+        return named
+    return session.exec(
+        select(Profile)
+        .where(Profile.app_id == app_id)
+        .order_by(Profile.id)  # type: ignore[arg-type]
+    ).first()
+
+
+def _default_profile_id(session: Session, app_id: int) -> int | None:
+    profile = _default_profile(session, app_id)
+    return int(profile.id) if profile is not None and profile.id is not None else None
+
+
+def _create_default_profile(session: Session, settings, row: App) -> Profile:  # noqa: ANN001
+    """Create the one-click profile (sources + ``options.json``) for a new app."""
+    source = _first_source_for_package(session, row.package_name)
+    source_ids = [int(source.id)] if source is not None and source.id is not None else []
+
+    profile = Profile(
+        app_id=int(row.id),
+        name=DEFAULT_PROFILE_NAME,
+        enabled_sources_json=dump_json(source_ids),
+        acknowledged_multi_source=False,
+        force=False,
+        output_package_id=f"{row.package_name}.patched",
+        auto_apply=True,
+    )
+    session.add(profile)
+    session.commit()
+    session.refresh(profile)
+
+    try:
+        # Local catalogue defaults keep POST /api/apps fast; the worker re-runs
+        # options-create (merge) at build time, so nothing is lost.
+        payload = build_default_options(session, row, [source]) if source is not None else []
+        write_options(settings, profile, payload)
+    except Exception:  # noqa: BLE001 - a broken options file must not block the app
+        logger.warning("default options init failed for app %s", row.package_name, exc_info=True)
+        try:
+            write_options(settings, profile, [])
+        except Exception:  # noqa: BLE001
+            logger.warning("could not write an empty options file for app %s", row.package_name)
+    session.add(profile)
+    session.commit()
+    session.refresh(profile)
+    return profile
+
+
 def _to_read(session: Session, row: App) -> AppRead:
-    return AppRead.from_row(row, profile_count=_profile_count(session, row.id))
+    return AppRead.from_row(
+        row,
+        profile_count=_profile_count(session, row.id),
+        default_profile_id=_default_profile_id(session, row.id),
+    )
 
 
 @router.get("", response_model=list[AppRead])
@@ -285,6 +366,12 @@ def create_app(payload: AppCreate, session: SessionDep, settings: SettingsDep) -
     session.add(row)
     session.commit()
     session.refresh(row)
+
+    try:
+        _create_default_profile(session, settings, row)
+    except Exception:  # noqa: BLE001 - app creation must not fail on profile setup
+        logger.warning("default profile creation failed for %s", row.package_name, exc_info=True)
+
     return _to_read(session, row)
 
 
@@ -457,3 +544,13 @@ def verify_cert(app_id: int, session: SessionDep, settings: SettingsDep) -> Mess
         ok=True,
         message=f"pinned {original.cert_sha256} for {row.package_name}",
     )
+
+
+@router.post("/{app_id}/ensure-profile", response_model=ProfileRead)
+def ensure_profile(app_id: int, session: SessionDep, settings: SettingsDep) -> ProfileRead:
+    """Idempotently return the app's default profile, creating it when missing."""
+    row = _find_app(session, app_id)
+    profile = _default_profile(session, row.id)
+    if profile is None:
+        profile = _create_default_profile(session, settings, row)
+    return profile_read(session, profile)

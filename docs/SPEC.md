@@ -260,7 +260,7 @@ java -jar APKEditor.jar m -i splits/ -o merged.apk
 | `patch_source` | id, name, kind, repo_url, manifest_url, channel(`stable`/`dev`), enabled, last_version, last_checked_at, pinned_pubkey, **check_interval_minutes** | **有効なソースだけ**をビルドに使う。TOFUで公開鍵/指紋をピン留め。既定のチェック間隔は6h（ソース単位で上書き可） |
 | `patch_bundle` | id, source_id, version, mpp_path, sha256, created_at | `download_url`（スキームレスならhttps付与）から取得・キャッシュ。`.asc` があれば検証 |
 | `patch_catalog` | id, bundle_id, package_name, patch_name, description, app_display_name, category, default_enabled, options_json, compatible_versions, apk_file_type | `patches-list.json` から取り込み。UIのパッチ選択リスト。`description`/`app_display_name` は後付けカラム（`init_db()` が既存DBへ `ALTER TABLE` する） |
-| `app` | id, package_name, display_name, **enabled**, required_input_type, acquisition_source(`justapk`/`manual`), supported_versions_json, pinned_cert_sha256, version_policy(`latest_supported`/`force_latest`), **auto_patch** | `supported_versions_json` は `list-versions -x` の結果をキャッシュ。**既定は latest_supported**（justapk の最新版がサポート対象ならそのまま使う）。取得は justapk `--no-convert`。**`enabled=true` のアプリだけが定期監視対象** |
+| `app` | id, package_name, display_name, **enabled**, required_input_type, acquisition_source(`justapk`/`manual`), supported_versions_json, pinned_cert_sha256, version_policy(`latest_supported`/`force_latest`), **auto_patch** | `supported_versions_json` は `list-versions -x` の結果をキャッシュ。**既定は latest_supported**（justapk の最新版がサポート対象ならそのまま使う）。取得は justapk `--no-convert`。**`enabled=true` のアプリだけが定期監視対象**。登録時に既定 `Profile`（`Default`）を1件自動作成し、API の `default_profile_id` で返す（UI はそのままパッチ選択・ビルドへ遷移できる） |
 | `original_apk` | id, app_id, version_code, version_name, path, ext, source, source_url, sha256, cert_sha256, verified_at | **実際の** versionCode/versionName を base APK から読み取って保存。justapk の `version` やファイル名は記録しない。同一(key)は再利用 |
 | `profile` | id, app_id, name, **enabled_sources_json**, **options_path**, acknowledged_multi_source, force, output_package_id, **auto_apply** | `enabled_sources_json` に有効な複数ソースID（エキスパートモードの複数選択）。`options_path` が `options-create` 形式のJSON（バンドルごとの配列）で、**デフォルト選択 + ユーザーの上書きの唯一の真実**。`acknowledged_multi_source` は競合警告を承認したフラグ。**`output_package_id` は元と別IDを既定**。`auto_apply=true` だけ自動適用 |
 | `build` | id, profile_id, **trigger**(`manual`/`scheduled`), status, upstream_version_code, bundle_versions_json, input_sha256, output_sha256, pid, exit_code, started_at, finished_at, error | 状態: `queued/running/fetching/patching/publishing/published/failed/canceled`。`pid` はキャンセル用。**`trigger=scheduled` で自動適用分を識別** |
@@ -363,7 +363,8 @@ java -jar <morphe.jar> patch \
 | GET/POST | `/api/sources` | パッチソース一覧 / 追加（URL 正規化） |
 | GET/PATCH/DELETE | `/api/sources/{id}` | 取得・有効切替/channel 変更・削除 |
 | POST | `/api/sources/{id}/refresh` | manifest 再取得・カタログ更新 |
-| GET/POST | `/api/apps` | アプリ一覧 / 追加（`display_name`・`supported_versions`・`required_input_type` はカタログから自動補完） |
+| GET/POST | `/api/apps` | アプリ一覧 / 追加（`display_name`・`supported_versions`・`required_input_type` はカタログから自動補完）。追加時に既定プロファイル（`Default`, `auto_apply=true`, `options.json` 初期化）を自動作成し `default_profile_id` を返す |
+| POST | `/api/apps/{id}/ensure-profile` | 既定プロファイルの冪等保証（無ければ作成、あれば返す） |
 | GET | `/api/apps/catalog?source_id=&include_registered=` | 有効ソースの最新バンドルから登録候補を集約（`package_name`/`display_name`/`required_input_type`/`patch_count`/`sources`/`supported_versions`/`registered`/`app_id`） |
 | GET/PATCH/DELETE | `/api/apps/{id}` | アプリ取得・更新・削除 |
 | POST | `/api/apps/{id}/resolve-versions` | `list-versions -x` の解決結果 |

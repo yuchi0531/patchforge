@@ -568,7 +568,7 @@ export function SourcesPage() {
             <AlertDialogTitle>パッチソースを削除</AlertDialogTitle>
             <AlertDialogDescription>
               {deleteTarget?.name || deleteTarget?.manifest_url} を削除します。取得済みバンドル・カタログも削除され、
-              このソースを使うプロファイルはビルドできなくなります。
+              このソースを使うアプリのパッチ設定はビルドできなくなります。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

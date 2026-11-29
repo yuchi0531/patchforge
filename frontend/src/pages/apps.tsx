@@ -3,6 +3,7 @@ import {
   Loader2Icon,
   PackageIcon,
   PackageSearchIcon,
+  PlayIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
@@ -149,6 +150,7 @@ export function AppsPage() {
   const [resolving, setResolving] = useState(false)
   const [pinning, setPinning] = useState(false)
   const [busyId, setBusyId] = useState<number | null>(null)
+  const [buildingId, setBuildingId] = useState<number | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<AppItem | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -380,6 +382,24 @@ export function AppsPage() {
       toast.error(err instanceof ApiError ? err.message : "更新に失敗しました")
     } finally {
       setBusyId(null)
+    }
+  }
+
+  async function buildNow(app: AppItem) {
+    setBuildingId(app.id)
+    try {
+      const appProfile = await api.apps.ensureProfile(app.id)
+      const result = await api.builds.start({ profile_id: appProfile.id })
+      toast.success(`${app.display_name || app.package_name} のビルドを開始しました`, {
+        action: {
+          label: "ログを見る",
+          onClick: () => navigate(`/builds?build_id=${result.build_id}`),
+        },
+      })
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "ビルドを開始できませんでした")
+    } finally {
+      setBuildingId(null)
     }
   }
 
@@ -745,12 +765,20 @@ export function AppsPage() {
                       <TableCell className="pr-4 text-right">
                         <div className="flex items-center justify-end gap-1">
                           <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            title="パッチを設定"
+                            size="sm"
+                            variant="outline"
                             render={<Link to={`/patches?app_id=${app.id}`} />}
                           >
                             <SlidersHorizontalIcon />
+                            パッチ設定
+                          </Button>
+                          <Button
+                            size="sm"
+                            onClick={() => void buildNow(app)}
+                            disabled={buildingId === app.id}
+                          >
+                            {buildingId === app.id ? <Loader2Icon className="animate-spin" /> : <PlayIcon />}
+                            ビルド
                           </Button>
                           <Button variant="ghost" size="icon-sm" title="APK / APKM アップロード" onClick={() => openUpload(app)}>
                             <UploadIcon />
@@ -1003,7 +1031,7 @@ export function AppsPage() {
             </AlertDialogMedia>
             <AlertDialogTitle>アプリを削除</AlertDialogTitle>
             <AlertDialogDescription>
-              {deleteTarget?.display_name || deleteTarget?.package_name} を削除します。関連するプロファイル・ビルド履歴も削除されます。
+              {deleteTarget?.display_name || deleteTarget?.package_name} を削除します。関連するパッチ設定・ビルド履歴も削除されます。
               この操作は取り消せません。
             </AlertDialogDescription>
           </AlertDialogHeader>

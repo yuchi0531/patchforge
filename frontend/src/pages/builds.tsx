@@ -67,6 +67,7 @@ import {
   statusLabel,
 } from "@/lib/format"
 import type {
+  AppItem,
   ArtifactItem,
   BuildDetail,
   BuildItem,
@@ -102,6 +103,7 @@ export function BuildsPage() {
   const buildIdParam = searchParams.get("build_id")
   const openedQueryBuild = useRef<number | null>(null)
   const [builds, setBuilds] = useState<BuildItem[]>([])
+  const [apps, setApps] = useState<AppItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [statusFilter, setStatusFilter] = useState(statusParam ?? "all")
@@ -119,8 +121,13 @@ export function BuildsPage() {
 
   async function load(showToast = false) {
     try {
-      const list = await api.builds.list({ limit: 100 })
-      setBuilds(list)
+      const [listResult, appsResult] = await Promise.allSettled([
+        api.builds.list({ limit: 100 }),
+        api.apps.list(),
+      ])
+      if (listResult.status === "rejected") throw listResult.reason
+      setBuilds(listResult.value)
+      if (appsResult.status === "fulfilled") setApps(appsResult.value)
       setError(null)
     } catch (err) {
       const message = err instanceof ApiError ? err.message : "ビルド履歴を取得できませんでした"
@@ -265,6 +272,11 @@ export function BuildsPage() {
     }
   }
 
+  function buildAppName(build: BuildItem): string {
+    const app = apps.find((item) => item.id === build.app_id)
+    return app?.display_name || build.app_display_name || buildPackageName(build)
+  }
+
   const filtered = builds.filter((build) => {
     const statusMatch = statusFilter === "all" || build.status === statusFilter
     const triggerMatch = triggerFilter === "all" || build.trigger === triggerFilter
@@ -356,7 +368,7 @@ export function BuildsPage() {
             <EmptyState
               icon={HammerIcon}
               title="ビルド履歴がありません"
-              description="パッチ画面からプロファイルを保存し、ビルドを実行してください。"
+              description="アプリを選び、パッチ設定からビルドを実行してください。"
             />
           ) : (
             <Table>
@@ -388,7 +400,8 @@ export function BuildsPage() {
                         <div className="text-[11px] text-muted-foreground">{fmtRelative(build.created_at ?? build.started_at)}</div>
                       </TableCell>
                       <TableCell className="max-w-[280px]">
-                        <div className="truncate font-medium">{buildPackageName(build)}</div>
+                        <div className="truncate font-medium">{buildAppName(build)}</div>
+                        <div className="truncate font-mono text-[10px] text-muted-foreground">{buildPackageName(build)}</div>
                         <div className="truncate text-xs text-muted-foreground">{build.step || build.error || "—"}</div>
                         {active ? (
                           <div className="mt-1 h-1 w-32 overflow-hidden rounded-full bg-muted">
@@ -461,7 +474,7 @@ export function BuildsPage() {
               {detail ? <StatusBadge status={detail.build.status} /> : null}
             </DialogTitle>
             <DialogDescription>
-              {detail ? buildPackageName(detail.build) : "—"} / {detail?.build.upstream_version_name ?? detail?.build.upstream_version_code ?? "version unknown"}
+              {detail ? buildAppName(detail.build) : "—"} / {detail?.build.upstream_version_name ?? detail?.build.upstream_version_code ?? "version unknown"}
             </DialogDescription>
           </DialogHeader>
 

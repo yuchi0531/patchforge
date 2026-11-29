@@ -373,9 +373,15 @@ class AppRead(BaseSchema):
     version_policy: str
     auto_patch: bool
     profile_count: int = 0
+    default_profile_id: int | None = None
 
     @classmethod
-    def from_row(cls, row: Any, profile_count: int = 0) -> "AppRead":
+    def from_row(
+        cls,
+        row: Any,
+        profile_count: int = 0,
+        default_profile_id: int | None = None,
+    ) -> "AppRead":
         versions = [str(v) for v in loads_list(row.supported_versions_json)]
         return cls(
             id=row.id,
@@ -390,6 +396,7 @@ class AppRead(BaseSchema):
             version_policy=row.version_policy,
             auto_patch=bool(row.auto_patch),
             profile_count=profile_count,
+            default_profile_id=default_profile_id,
         )
 
 

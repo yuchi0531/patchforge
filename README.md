@@ -170,7 +170,8 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | GET/POST | `/api/sources` | URL 正規化（`github.com/o/r` → raw manifest） |
 | GET/PATCH/DELETE | `/api/sources/{id}` | |
 | POST | `/api/sources/{id}/refresh` | サービス未実装時は 200 `{service_available:false}` |
-| GET/POST | `/api/apps` | パッケージ重複は 409。`display_name` / `supported_versions` / `required_input_type` はカタログから自動補完（明示指定が優先） |
+| GET/POST | `/api/apps` | パッケージ重複は 409。`display_name` / `supported_versions` / `required_input_type` はカタログから自動補完（明示指定が優先）。**登録時に既定プロファイル（`Default`, `auto_apply=true`）と `options.json` を自動作成**し、`default_profile_id` を返す |
+| POST | `/api/apps/{id}/ensure-profile` | 既定プロファイルが無ければ作成し、あればそのまま返す（冪等。既存DBのアプリ用） |
 | GET | `/api/apps/catalog?source_id=&include_registered=` | パッチソースの最新バンドルから登録候補アプリ一覧（`{apps:[{package_name,display_name,required_input_type,patch_count,sources[],supported_versions[],registered,app_id}], count}`） |
 | GET/PATCH/DELETE | `/api/apps/{id}` | |
 | POST | `/api/apps/{id}/resolve-versions` | `{versions:[{version,version_code,experimental}]}` |

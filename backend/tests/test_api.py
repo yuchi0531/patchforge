@@ -1663,3 +1663,109 @@ def test_default_check_interval_syncs_scheduler_key(auth_client):
     view = auth_client.get("/api/settings").json()
     assert view["editable"]["default_check_interval_minutes"] == 45
     assert view["editable"]["scheduler.interval_minutes"] == 45
+
+
+# ------------------------------------------------- default profile on app create
+def test_create_app_creates_default_profile(auth_client):
+    source_a = seed_catalog(
+        package_name="com.default.app",
+        source_name="Primary",
+        patches=(("Hide ads", True),),
+        versions="1.0.0",
+    )
+    source_b = seed_catalog(
+        package_name="com.other.app",
+        source_name="Universal Only",
+        patches=(("Universal tweak", True),),
+        versions="2.0.0",
+    )
+    # Only source B carries a universal patch, so it can serve any package.
+    with session_scope() as session:
+        session.add(
+            PatchCatalog(
+                bundle_id=source_b["bundle_id"],
+                package_name="*",
+                patch_name="Universal only patch",
+                apk_file_type="APK_REQUIRED",
+            )
+        )
+
+    created = auth_client.post("/api/apps", json={"package_name": "com.default.app"})
+    assert created.status_code == 201, created.text
+    body = created.json()
+    default_id = body["default_profile_id"]
+    assert isinstance(default_id, int)
+
+    profile = auth_client.get(f"/api/profiles/{default_id}").json()
+    assert profile["name"] == "Default"
+    assert profile["app_id"] == body["id"]
+    assert profile["auto_apply"] is True
+    assert profile["output_package_id"] == "com.default.app.patched"
+    assert profile["enabled_sources"] == [source_a["source_id"]]
+    assert profile["options_initialized"] is True
+    options = auth_client.get(f"/api/profiles/{default_id}/options").json()
+    assert any("Hide ads" in entry["patches"] for entry in options)
+
+    listed = auth_client.get("/api/apps").json()
+    listed_app = next(item for item in listed if item["id"] == body["id"])
+    assert listed_app["default_profile_id"] == default_id
+    assert listed_app["profile_count"] == 1
+
+    # Universal patches count as coverage for otherwise-unknown packages.
+    universal = auth_client.post("/api/apps", json={"package_name": "com.uni.app"})
+    assert universal.status_code == 201
+    uni_profile = auth_client.get(
+        f"/api/profiles/{universal.json()['default_profile_id']}"
+    ).json()
+    assert uni_profile["enabled_sources"] == [source_b["source_id"]]
+
+
+def test_create_app_without_matching_source_makes_empty_default_profile(auth_client):
+    created = auth_client.post("/api/apps", json={"package_name": "com.no.catalog"})
+    assert created.status_code == 201
+    body = created.json()
+    assert body["default_profile_id"] is not None
+    profile = auth_client.get(f"/api/profiles/{body['default_profile_id']}").json()
+    assert profile["name"] == "Default"
+    assert profile["enabled_sources"] == []
+    assert profile["options_initialized"] is True  # empty [] file is written
+    assert auth_client.get(f"/api/profiles/{body['default_profile_id']}/options").json() == []
+
+
+def test_ensure_profile_is_idempotent(auth_client):
+    source = seed_catalog(
+        package_name="com.ensure.app",
+        source_name="Ensure Source",
+        patches=(("Hide ads", True),),
+    )
+    created = auth_client.post("/api/apps", json={"package_name": "com.ensure.app"}).json()
+    app_id = created["id"]
+    first_profile_id = created["default_profile_id"]
+
+    ensured = auth_client.post(f"/api/apps/{app_id}/ensure-profile")
+    assert ensured.status_code == 200
+    assert ensured.json()["id"] == first_profile_id
+    assert ensured.json()["name"] == "Default"
+
+    # Deleting the auto profile and calling ensure again recreates it.
+    assert auth_client.delete(f"/api/profiles/{first_profile_id}").status_code == 200
+    recreated = auth_client.post(f"/api/apps/{app_id}/ensure-profile")
+    assert recreated.status_code == 200
+    body = recreated.json()
+    assert body["name"] == "Default"
+    assert body["app_id"] == app_id
+    assert body["enabled_sources"] == [source["source_id"]]
+    assert body["options_initialized"] is True
+    assert auth_client.get(f"/api/apps/{app_id}").json()["default_profile_id"] == body["id"]
+
+    # An app that only has a user-made profile returns that profile as-is.
+    assert auth_client.delete(f"/api/profiles/{body['id']}").status_code == 200
+    manual = auth_client.post(
+        "/api/profiles",
+        json={"app_id": app_id, "name": "custom", "enabled_sources": [source["source_id"]]},
+    )
+    assert manual.status_code == 201
+    again = auth_client.post(f"/api/apps/{app_id}/ensure-profile")
+    assert again.status_code == 200
+    assert again.json()["id"] == manual.json()["id"]
+    assert again.json()["name"] == "custom"

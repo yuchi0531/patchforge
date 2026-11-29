@@ -90,6 +90,7 @@ export interface AppItem {
   last_checked_at?: string | null
   profile_count?: number | null
   original_count?: number | null
+  default_profile_id?: number | null
 }
 
 
