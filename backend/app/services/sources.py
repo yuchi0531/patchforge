@@ -522,6 +522,7 @@ async def fetch_bundle_manifest(
 class CatalogPatch:
     name: str
     description: str = ""
+    app_display_name: str | None = None
     default: bool = False
     category: str | None = None
     compatible_packages: list[dict] = field(default_factory=list)
@@ -579,10 +580,24 @@ def parse_patches_list(payload: Any) -> list[CatalogPatch]:
                 if candidate:
                     apk_type = str(candidate)
                     break
+        display_name = None
+        for package in compatible:
+            if not isinstance(package, dict):
+                continue
+            candidate = (
+                package.get("name")
+                or package.get("displayName")
+                or package.get("display_name")
+            )
+            if candidate:
+                display_name = str(candidate).strip() or None
+            if display_name:
+                break
         result.append(
             CatalogPatch(
                 name=str(item.get("name") or f"patch-{index}"),
                 description=str(item.get("description") or ""),
+                app_display_name=display_name,
                 default=bool(item.get("default")),
                 category=item.get("category") or None,
                 compatible_packages=[p for p in compatible if isinstance(p, dict)],
@@ -604,6 +619,31 @@ def _compatible_versions_json(package: dict) -> str:
         if version is not None:
             versions.append(str(version))
     return json.dumps(versions, ensure_ascii=False)
+
+
+def catalog_metadata(patch: CatalogPatch, package: Mapping[str, Any] | None = None) -> dict:
+    """Description / app display name for a catalogue row.
+
+    ``patch_catalog`` may or may not have ``description`` / ``app_display_name``
+    columns yet (models are edited in parallel), so the values are computed
+    here and assigned only when the columns exist.
+    """
+    package = package or {}
+    display = (
+        package.get("name")
+        or package.get("displayName")
+        or package.get("display_name")
+        or patch.app_display_name
+    )
+    return {
+        "description": patch.description or "",
+        "app_display_name": str(display).strip() if display else None,
+    }
+
+
+def _catalog_has_column(name: str) -> bool:
+    table = getattr(PatchCatalog, "__table__", None)
+    return table is not None and name in table.columns
 
 
 def update_catalog(
@@ -649,6 +689,13 @@ def update_catalog(
                 or package.get("apk_file_type")
                 or patch.apk_file_type
             )
+            metadata = catalog_metadata(patch, package)
+            # Optional columns added by the model workstream; assign only when
+            # the mapped table actually has them.
+            if _catalog_has_column("description"):
+                row.description = metadata["description"]
+            if _catalog_has_column("app_display_name"):
+                row.app_display_name = metadata["app_display_name"]
             session.add(row)
 
     removed = 0

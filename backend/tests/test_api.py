@@ -131,6 +131,8 @@ def seed_catalog(
     version: str = "1.0.0",
     enabled: bool = True,
     patches: tuple[tuple[str, bool], ...] = (("Hide ads", True), ("Clone app", False)),
+    apk_file_type: str = "APK_REQUIRED",
+    versions: str = "1.0.0,1.0.1",
 ) -> dict:
     """Create a source + bundle + catalogue rows; returns ids."""
     with session_scope() as session:
@@ -143,7 +145,12 @@ def seed_catalog(
         )
         session.add(source)
         session.flush()
-        bundle = PatchBundle(source_id=source.id, version=version, mpp_path=f"/tmp/{version}.mpp", sha256="a" * 64)
+        bundle = PatchBundle(
+            source_id=source.id,
+            version=version,
+            mpp_path=f"/tmp/source-{source.id}/{version}.mpp",
+            sha256="a" * 64,
+        )
         session.add(bundle)
         session.flush()
         for patch_name, default in patches:
@@ -165,8 +172,8 @@ def seed_catalog(
                             }
                         ]
                     ),
-                    compatible_versions="1.0.0,1.0.1",
-                    apk_file_type="APK_REQUIRED",
+                    compatible_versions=versions,
+                    apk_file_type=apk_file_type,
                 )
             )
         return {"source_id": source.id, "bundle_id": bundle.id}
@@ -1359,3 +1366,300 @@ def test_patches_defaults_to_enabled_sources(auth_client):
         f"/api/patches?include_disabled=true&source_id={disabled['source_id']}"
     ).json()["sources"]
     assert [group["source_id"] for group in included] == [disabled["source_id"]]
+
+
+# --------------------------------------------------------------- app catalog
+def test_app_catalog_aggregates_and_filters(auth_client):
+    youtube = seed_catalog(
+        package_name="com.google.android.youtube",
+        source_name="Source A",
+        patches=(("Hide ads", True),),
+        versions="21.47.483,21.30.216",
+    )
+    twitter = seed_catalog(
+        package_name="com.twitter.android",
+        source_name="Source A",
+        patches=(("Hide ads", True), ("Copy media link", False)),
+        apk_file_type="APKM",
+        versions="12.19.1-release.0",
+    )
+    seed_catalog(
+        package_name="com.reddit.frontpage",
+        source_name="Source B",
+        patches=(("Hide ads", True),),
+        enabled=False,
+    )
+    # Wildcard catalogue rows cannot be registered and must be filtered out.
+    with session_scope() as session:
+        for index, wildcard in enumerate(("*", "universal", "ALL")):
+            session.add(
+                PatchCatalog(
+                    bundle_id=youtube["bundle_id"],
+                    package_name=wildcard,
+                    patch_name=f"Universal patch {index}",
+                    apk_file_type="APK_REQUIRED",
+                )
+            )
+
+    response = auth_client.get("/api/apps/catalog")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] == 2
+    entries = {entry["package_name"]: entry for entry in body["apps"]}
+
+    yt = entries["com.google.android.youtube"]
+    assert yt["display_name"] == "YouTube"
+    assert yt["required_input_type"] == "APK"
+    assert yt["patch_count"] == 1
+    assert yt["supported_versions"] == ["21.47.483", "21.30.216"]
+    assert yt["registered"] is False and yt["app_id"] is None
+    assert [source["source_name"] for source in yt["sources"]] == ["Source A"]
+    assert yt["sources"][0]["bundle_version"] == "1.0.0"
+
+    x = entries["com.twitter.android"]
+    assert x["display_name"] == "X"
+    assert x["required_input_type"] == "APKM"
+    assert x["patch_count"] == 2
+    assert x["sources"][0]["patch_count"] == 2
+    assert x["supported_versions"] == ["12.19.1-release.0"]
+
+    # Disabled sources are excluded by default but usable when explicitly selected.
+    assert "com.reddit.frontpage" not in entries
+    explicit = auth_client.get(f"/api/apps/catalog?source_id={twitter['source_id']}")
+    assert explicit.status_code == 200
+    assert [entry["package_name"] for entry in explicit.json()["apps"]] == ["com.twitter.android"]
+
+    # Registration flags follow the App table.
+    app_id = make_app(auth_client, "com.google.android.youtube", display_name="YouTube")
+    refreshed = auth_client.get("/api/apps/catalog").json()
+    yt = next(e for e in refreshed["apps"] if e["package_name"] == "com.google.android.youtube")
+    assert yt["registered"] is True
+    assert yt["app_id"] == app_id
+    hidden = auth_client.get("/api/apps/catalog?include_registered=false").json()
+    assert all(not entry["registered"] for entry in hidden["apps"])
+    assert [entry["package_name"] for entry in hidden["apps"]] == ["com.twitter.android"]
+
+
+def test_app_catalog_uses_latest_bundle_per_source(auth_client):
+    ids = seed_catalog(package_name="com.example.app", source_name="Source L")
+    with session_scope() as session:
+        older = session.get(PatchBundle, ids["bundle_id"])
+        newer = PatchBundle(
+            source_id=older.source_id,
+            version="2.0.0",
+            mpp_path="/tmp/2.0.0.mpp",
+            sha256="b" * 64,
+        )
+        session.add(newer)
+        session.flush()
+        session.add(
+            PatchCatalog(
+                bundle_id=newer.id,
+                package_name="com.other.app",
+                patch_name="Other patch",
+                apk_file_type="APK_REQUIRED",
+            )
+        )
+
+    packages = [
+        entry["package_name"] for entry in auth_client.get("/api/apps/catalog").json()["apps"]
+    ]
+    assert packages == ["com.other.app"]
+
+
+def test_app_create_autofills_from_catalog(auth_client):
+    seed_catalog(
+        package_name="com.google.android.youtube",
+        source_name="Auto Source",
+        patches=(("Hide ads", True),),
+        versions="21.47.483,21.30.216",
+    )
+    seed_catalog(
+        package_name="com.twitter.android",
+        source_name="Auto Source",
+        patches=(("Hide ads", True),),
+        apk_file_type="APKM",
+        versions="12.19.1-release.0",
+    )
+
+    created = auth_client.post("/api/apps", json={"package_name": "com.google.android.youtube"})
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["display_name"] == "YouTube"
+    assert body["supported_versions"] == ["21.47.483", "21.30.216"]
+    assert body["required_input_type"] == "APK"
+
+    apkm = auth_client.post("/api/apps", json={"package_name": "com.twitter.android"})
+    assert apkm.status_code == 201
+    assert apkm.json()["display_name"] == "X"
+    assert apkm.json()["required_input_type"] == "APKM"
+    assert apkm.json()["supported_versions"] == ["12.19.1-release.0"]
+
+    # Explicit values always win over catalogue inference.
+    seed_catalog(
+        package_name="com.instagram.android",
+        source_name="Auto Source",
+        patches=(("Hide ads", True),),
+        apk_file_type="APKM",
+        versions="452.1.0.53.64",
+    )
+    explicit = auth_client.post(
+        "/api/apps",
+        json={
+            "package_name": "com.instagram.android",
+            "display_name": "IG custom",
+            "required_input_type": "apk",
+            "supported_versions": ["9.9.9"],
+        },
+    )
+    assert explicit.status_code == 201
+    assert explicit.json()["display_name"] == "IG custom"
+    assert explicit.json()["required_input_type"] == "APK"
+    assert explicit.json()["supported_versions"] == ["9.9.9"]
+
+    guessed = auth_client.post("/api/apps", json={"package_name": "com.example.app"})
+    assert guessed.status_code == 201
+    assert guessed.json()["display_name"] == "Example"
+    assert guessed.json()["supported_versions"] == []
+
+
+# ------------------------------------------------------- Hydrogen UX audit P0/P1
+def test_init_db_migrates_legacy_patch_catalog():
+    """An old DB without description/app_display_name must upgrade in place."""
+    engine = get_engine()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE patch_catalog")
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE patch_catalog (
+                id INTEGER PRIMARY KEY,
+                bundle_id INTEGER,
+                package_name TEXT,
+                patch_name TEXT,
+                category TEXT,
+                default_enabled BOOLEAN,
+                options_json TEXT,
+                compatible_versions TEXT,
+                apk_file_type TEXT
+            )
+            """
+        )
+    init_db(engine)
+    with engine.connect() as connection:
+        columns = {
+            str(row[1])
+            for row in connection.exec_driver_sql("PRAGMA table_info(patch_catalog)").fetchall()
+        }
+    assert {"description", "app_display_name"} <= columns
+
+
+def test_patches_expose_description_and_include_universal(auth_client):
+    from sqlmodel import select
+
+    from app.models.tables import PatchCatalog
+
+    ids = seed_catalog(package_name="com.example.app", patches=(("Hide ads", True),))
+    with session_scope() as session:
+        row = session.exec(select(PatchCatalog).where(PatchCatalog.patch_name == "Hide ads")).first()
+        row.description = "Removes ads everywhere"
+        row.app_display_name = "Example App"
+        session.add(row)
+        session.add(
+            PatchCatalog(
+                bundle_id=ids["bundle_id"],
+                package_name="*",
+                patch_name="Universal tweaks",
+                description="Applies to every app",
+                apk_file_type="APK_REQUIRED",
+            )
+        )
+
+    patches = auth_client.get("/api/patches?package=com.example.app").json()["sources"][0]["patches"]
+    by_name = {patch["name"]: patch for patch in patches}
+    assert "Universal tweaks" in by_name
+    assert by_name["Universal tweaks"]["package_name"] == "*"
+    assert by_name["Hide ads"]["description"] == "Removes ads everywhere"
+    assert by_name["Hide ads"]["app_display_name"] == "Example App"
+
+    without_universal = auth_client.get(
+        "/api/patches?package=com.example.app&include_universal=false"
+    ).json()["sources"][0]["patches"]
+    assert "Universal tweaks" not in {patch["name"] for patch in without_universal}
+
+
+def test_app_catalog_prefers_app_display_name(auth_client):
+    from sqlmodel import select
+
+    from app.models.tables import PatchCatalog
+
+    seed_catalog(package_name="com.example.custom", source_name="Named Source", patches=(("P", True),))
+    with session_scope() as session:
+        row = session.exec(
+            select(PatchCatalog).where(PatchCatalog.package_name == "com.example.custom")
+        ).first()
+        row.app_display_name = "Custom App"
+        session.add(row)
+
+    entry = auth_client.get("/api/apps/catalog").json()["apps"][0]
+    assert entry["package_name"] == "com.example.custom"
+    assert entry["display_name"] == "Custom App"
+
+
+def test_profile_source_change_merges_options(auth_client):
+    source_a = seed_catalog(
+        package_name="com.example.app",
+        source_name="Source A",
+        patches=(("Hide ads", True),),
+    )
+    source_b = seed_catalog(
+        package_name="com.example.app",
+        source_name="Source B",
+        patches=(("Clone app", False),),
+    )
+    app_id = make_app(auth_client)
+    profile = make_profile(auth_client, app_id, [source_a["source_id"]]).json()
+
+    # The user turns "Hide ads" off; the selection must survive a source change.
+    options_path = Path(profile["options_path"])
+    payload = json.loads(options_path.read_text(encoding="utf-8"))
+    payload[0]["patches"]["Hide ads"]["enabled"] = False
+    options_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    added = auth_client.patch(
+        f"/api/profiles/{profile['id']}",
+        json={
+            "enabled_sources": [source_a["source_id"], source_b["source_id"]],
+            "acknowledged_multi_source": True,
+        },
+    )
+    assert added.status_code == 200
+    merged = json.loads(Path(added.json()["options_path"]).read_text(encoding="utf-8"))
+    assert len(merged) == 2
+    assert merged[0]["meta"]["source_id"] == source_a["source_id"]
+    assert merged[0]["patches"]["Hide ads"]["enabled"] is False  # user choice kept
+    assert merged[1]["meta"]["source_id"] == source_b["source_id"]
+    assert merged[1]["patches"]["Clone app"]["enabled"] is False  # new source default
+
+    removed = auth_client.patch(
+        f"/api/profiles/{profile['id']}",
+        json={"enabled_sources": [source_b["source_id"]]},
+    )
+    assert removed.status_code == 200
+    final = json.loads(Path(removed.json()["options_path"]).read_text(encoding="utf-8"))
+    assert len(final) == 1
+    assert "Clone app" in final[0]["patches"]
+    assert "Hide ads" not in final[0]["patches"]
+
+
+def test_default_check_interval_syncs_scheduler_key(auth_client):
+    patched = auth_client.patch(
+        "/api/settings", json={"default_check_interval_minutes": 45}
+    )
+    assert patched.status_code == 200
+    assert patched.json()["default_check_interval_minutes"] == 45
+    assert patched.json()["scheduler_interval_minutes"] == 45
+    assert auth_client.get("/api/scheduler/status").json()["interval_minutes"] == 45
+
+    view = auth_client.get("/api/settings").json()
+    assert view["editable"]["default_check_interval_minutes"] == 45
+    assert view["editable"]["scheduler.interval_minutes"] == 45

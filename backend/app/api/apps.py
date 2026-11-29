@@ -21,6 +21,9 @@ from sqlmodel import Session, delete, func, select
 from app.api.deps import SessionDep, SettingsDep, conflict, http_error, not_found
 from app.core.bridge import call
 from app.models.schemas import (
+    AppCatalogEntry,
+    AppCatalogResponse,
+    AppCatalogSourceEntry,
     AppCreate,
     AppRead,
     AppUpdate,
@@ -29,10 +32,196 @@ from app.models.schemas import (
     ResolveVersionsResponse,
     dump_json,
     loads_list,
+    versions_from,
 )
-from app.models.tables import App, Artifact, Build, BuildLog, OriginalApk, Profile
+from app.models.tables import (
+    App,
+    Artifact,
+    Build,
+    BuildLog,
+    OriginalApk,
+    PatchBundle,
+    PatchCatalog,
+    PatchSource,
+    Profile,
+)
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
+
+
+KNOWN_DISPLAY_NAMES = {
+    "com.google.android.youtube": "YouTube",
+    "com.google.android.apps.youtube.music": "YouTube Music",
+    "com.reddit.frontpage": "Reddit",
+    "com.twitter.android": "X",
+    "com.instagram.android": "Instagram",
+    "com.spotify.music": "Spotify",
+    "com.discord": "Discord",
+    "org.telegram.messenger": "Telegram",
+}
+"""Friendly names for the packages the upstream patch bundles target."""
+
+GENERIC_PACKAGE_SEGMENTS = frozenset(
+    {"app", "apps", "android", "main", "mobile", "client", "release", "prod", "production"}
+)
+
+WILDCARD_PACKAGES = frozenset({"", "*", "universal", "all", "any", "com.example"})
+
+
+def is_wildcard_package(package_name: str | None) -> bool:
+    """``*``/``universal`` entries match every app, so they cannot be registered."""
+    candidate = (package_name or "").strip().lower()
+    return candidate in WILDCARD_PACKAGES or "*" in candidate
+
+
+def guess_display_name(package_name: str) -> str:
+    """Human readable label: known map first, then the last meaningful segment."""
+    if package_name in KNOWN_DISPLAY_NAMES:
+        return KNOWN_DISPLAY_NAMES[package_name]
+    segments = [segment for segment in package_name.split(".") if segment]
+    chosen: str | None = None
+    for segment in reversed(segments):
+        lowered = segment.lower()
+        if lowered in GENERIC_PACKAGE_SEGMENTS or lowered.isdigit():
+            continue
+        chosen = segment
+        break
+    label = chosen or (segments[-1] if segments else package_name)
+    words = [word for word in label.replace("-", " ").replace("_", " ").split() if word]
+    pretty = " ".join(word[:1].upper() + word[1:] for word in words)
+    return pretty or package_name
+
+
+def _latest_source_pairs(
+    session: Session,
+    source_id: int | None = None,
+) -> list[tuple[PatchSource, PatchBundle]]:
+    """Latest ``patch_bundle`` per source (explicit ``source_id`` wins over the flag)."""
+    statement = select(PatchSource).order_by(PatchSource.id)  # type: ignore[arg-type]
+    if source_id is not None:
+        statement = statement.where(PatchSource.id == source_id)
+    else:
+        statement = statement.where(PatchSource.enabled == True)  # noqa: E712
+
+    pairs: list[tuple[PatchSource, PatchBundle]] = []
+    for source in session.exec(statement).all():
+        bundle = session.exec(
+            select(PatchBundle)
+            .where(PatchBundle.source_id == source.id)
+            .order_by(PatchBundle.id.desc())  # type: ignore[arg-type]
+        ).first()
+        if bundle is not None:
+            pairs.append((source, bundle))
+    return pairs
+
+
+def _catalog_rows(
+    session: Session,
+    *,
+    source_id: int | None = None,
+    package: str | None = None,
+) -> list[tuple[PatchSource, PatchBundle, PatchCatalog]]:
+    pairs = _latest_source_pairs(session, source_id)
+    if not pairs:
+        return []
+    mapping = {int(bundle.id): (source, bundle) for source, bundle in pairs}
+    statement = (
+        select(PatchCatalog)
+        .where(PatchCatalog.bundle_id.in_(list(mapping)))  # type: ignore[attr-defined]
+        .order_by(PatchCatalog.bundle_id, PatchCatalog.patch_name)  # type: ignore[arg-type]
+    )
+    if package is not None:
+        statement = statement.where(PatchCatalog.package_name == package)
+    rows = session.exec(statement).all()
+    return [(mapping[int(row.bundle_id)][0], mapping[int(row.bundle_id)][1], row) for row in rows]
+
+
+def package_catalog_metadata(session: Session, package_name: str) -> tuple[list[str], bool]:
+    """``(supported_versions, needs_split_bundle)`` from the enabled catalogue."""
+    versions: list[str] = []
+    needs_apkm = False
+    for _source, _bundle, row in _catalog_rows(session, package=package_name):
+        if (row.apk_file_type or "").strip().upper() == "APKM":
+            needs_apkm = True
+        for version in versions_from(row.compatible_versions):
+            if version not in versions:
+                versions.append(version)
+    return versions, needs_apkm
+
+
+def build_app_catalog(
+    session: Session,
+    *,
+    source_id: int | None = None,
+    include_registered: bool = True,
+) -> AppCatalogResponse:
+    """Aggregate registerable apps from the latest bundle of every enabled source."""
+    entries: dict[str, dict] = {}
+    for source, bundle, row in _catalog_rows(session, source_id=source_id):
+        package_name = (row.package_name or "").strip()
+        if is_wildcard_package(package_name):
+            continue
+        entry = entries.get(package_name)
+        if entry is None:
+            entry = {
+                "patch_count": 0,
+                "needs_apkm": False,
+                "versions": [],
+                "sources": {},
+                "app_display_name": None,
+            }
+            entries[package_name] = entry
+        entry["patch_count"] += 1
+        if row.app_display_name and not entry["app_display_name"]:
+            entry["app_display_name"] = row.app_display_name.strip()
+        if (row.apk_file_type or "").strip().upper() == "APKM":
+            entry["needs_apkm"] = True
+        for version in versions_from(row.compatible_versions):
+            if version not in entry["versions"]:
+                entry["versions"].append(version)
+
+        by_source = entry["sources"]
+        source_entry = by_source.get(int(source.id))
+        if source_entry is None:
+            source_entry = {
+                "source_id": int(source.id),
+                "source_name": source.name,
+                "bundle_version": bundle.version,
+                "patch_count": 0,
+            }
+            by_source[int(source.id)] = source_entry
+        source_entry["patch_count"] += 1
+
+    registered = {
+        row.package_name: int(row.id)
+        for row in session.exec(select(App)).all()
+        if row.package_name and row.id is not None
+    }
+
+    apps: list[AppCatalogEntry] = []
+    for package_name, entry in entries.items():
+        app_id = registered.get(package_name)
+        apps.append(
+            AppCatalogEntry(
+                package_name=package_name,
+                display_name=entry["app_display_name"] or guess_display_name(package_name),
+                required_input_type="APKM" if entry["needs_apkm"] else "APK",
+                patch_count=int(entry["patch_count"]),
+                sources=[
+                    AppCatalogSourceEntry(**payload)
+                    for payload in sorted(
+                        entry["sources"].values(), key=lambda item: item["source_id"]
+                    )
+                ],
+                supported_versions=list(entry["versions"]),
+                registered=app_id is not None,
+                app_id=app_id,
+            )
+        )
+    if not include_registered:
+        apps = [entry for entry in apps if not entry.registered]
+    apps.sort(key=lambda entry: (-entry.patch_count, entry.package_name))
+    return AppCatalogResponse(apps=apps, count=len(apps))
 
 
 def _find_app(session: Session, app_id: int) -> App:
@@ -69,13 +258,26 @@ def create_app(payload: AppCreate, session: SessionDep, settings: SettingsDep) -
     existing = session.exec(select(App).where(App.package_name == payload.package_name)).first()
     if existing is not None:
         raise conflict(f"app {payload.package_name} already exists (id={existing.id})")
+
+    # Fill in what the catalogue already knows so the UI can accept a bare package id.
+    display_name = (payload.display_name or "").strip() or guess_display_name(payload.package_name)
+    explicit_fields = payload.model_fields_set
+    supported_versions = list(payload.supported_versions)
+    required_input_type = payload.required_input_type
+    if not supported_versions or "required_input_type" not in explicit_fields:
+        catalog_versions, needs_apkm = package_catalog_metadata(session, payload.package_name)
+        if not supported_versions:
+            supported_versions = catalog_versions
+        if "required_input_type" not in explicit_fields and needs_apkm:
+            required_input_type = "apkm"
+
     row = App(
         package_name=payload.package_name,
-        display_name=payload.display_name,
+        display_name=display_name,
         enabled=payload.enabled,
-        required_input_type=payload.required_input_type,
+        required_input_type=required_input_type,
         acquisition_source=payload.acquisition_source,
-        supported_versions_json=dump_json(payload.supported_versions),
+        supported_versions_json=dump_json(supported_versions),
         pinned_cert_sha256=payload.pinned_cert_sha256,
         version_policy=payload.version_policy,
         auto_patch=payload.auto_patch,
@@ -84,6 +286,20 @@ def create_app(payload: AppCreate, session: SessionDep, settings: SettingsDep) -
     session.commit()
     session.refresh(row)
     return _to_read(session, row)
+
+
+@router.get("/catalog", response_model=AppCatalogResponse)
+def list_app_catalog(
+    session: SessionDep,
+    source_id: int | None = Query(default=None),
+    include_registered: bool = Query(default=True),
+) -> AppCatalogResponse:
+    """Registerable apps discovered in the patch catalogues (latest bundle per source)."""
+    return build_app_catalog(
+        session,
+        source_id=source_id,
+        include_registered=include_registered,
+    )
 
 
 @router.get("/{app_id}", response_model=AppRead)

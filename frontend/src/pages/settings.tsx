@@ -25,7 +25,8 @@ import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
 import { api, ApiError } from "@/lib/api"
 import { fmtBytes } from "@/lib/format"
-import type { SettingsData } from "@/lib/types"
+import { StatusBadge } from "@/components/status-badge"
+import type { JustapkTestResult, SettingsData } from "@/lib/types"
 
 export function SettingsPage() {
   const [settings, setSettings] = useState<SettingsData>({})
@@ -33,7 +34,8 @@ export function SettingsPage() {
   const [interval, setIntervalValue] = useState("360")
   const [savingInterval, setSavingInterval] = useState(false)
   const [testing, setTesting] = useState(false)
-  const [testResult, setTestResult] = useState<string | null>(null)
+  const [testResult, setTestResult] = useState<JustapkTestResult | null>(null)
+  const [testError, setTestError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   async function load(showToast = false) {
@@ -81,9 +83,10 @@ export function SettingsPage() {
   async function testJustapk() {
     setTesting(true)
     setTestResult(null)
+    setTestError(null)
     try {
       const result = await api.settings.testJustapk()
-      setTestResult(JSON.stringify(result, null, 2))
+      setTestResult(result)
       if (result.ok === false) {
         toast.error("justapk CLI は未検出です。サーバー環境を確認してください")
       } else {
@@ -92,7 +95,7 @@ export function SettingsPage() {
       await load()
     } catch (err) {
       const message = err instanceof ApiError ? err.message : "justapk の疎通確認に失敗しました"
-      setTestResult(message)
+      setTestError(message)
       toast.error(message)
     } finally {
       setTesting(false)
@@ -227,9 +230,50 @@ export function SettingsPage() {
               疎通テスト
             </Button>
             {testResult ? (
-              <pre className="max-h-64 overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-[11px] leading-5 whitespace-pre-wrap text-zinc-200">
-                {testResult}
-              </pre>
+              <div className="space-y-3 rounded-xl border bg-muted/15 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    status={testResult.ok ? "published" : "failed"}
+                    label={testResult.ok ? "接続 OK" : "接続失敗"}
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    version: <span className="font-mono">{testResult.version ?? "—"}</span>
+                  </span>
+                  {testResult.returncode !== undefined ? (
+                    <span className="text-xs text-muted-foreground">exit: {testResult.returncode}</span>
+                  ) : null}
+                </div>
+                {testResult.detail ? (
+                  <p className="rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+                    {testResult.detail}
+                  </p>
+                ) : null}
+                <div>
+                  <p className="text-xs font-medium text-muted-foreground">ソース一覧</p>
+                  {testResult.sources?.length ? (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {testResult.sources.map((source) => (
+                        <span key={source} className="rounded-md border bg-background px-2 py-1 font-mono text-[11px]">
+                          {source}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-muted-foreground">API レスポンスにソース一覧は含まれていません。</p>
+                  )}
+                </div>
+                <details className="rounded-lg border bg-background px-3 py-2">
+                  <summary className="cursor-pointer text-xs font-medium text-muted-foreground">生 JSON を表示</summary>
+                  <pre className="mt-2 max-h-56 overflow-auto rounded-lg bg-zinc-950 p-2 font-mono text-[11px] leading-5 whitespace-pre-wrap text-zinc-200">
+                    {JSON.stringify(testResult, null, 2)}
+                  </pre>
+                </details>
+              </div>
+            ) : null}
+            {testError ? (
+              <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+                {testError}
+              </div>
             ) : null}
             <Separator />
             <div className="text-[11px] leading-5 text-muted-foreground">

@@ -92,6 +92,30 @@ export interface AppItem {
   original_count?: number | null
 }
 
+
+export interface AppCatalogSourceEntry {
+  source_id: number
+  source_name: string
+  bundle_version: string
+  patch_count: number
+}
+
+export interface AppCatalogEntry {
+  package_name: string
+  display_name: string
+  required_input_type: string
+  patch_count: number
+  sources: AppCatalogSourceEntry[]
+  supported_versions: string[]
+  registered: boolean
+  app_id?: number | null
+}
+
+export interface AppCatalogResponse {
+  apps: AppCatalogEntry[]
+  count: number
+}
+
 export interface ProfileItem {
   id: number
   app_id: number
@@ -301,6 +325,7 @@ export interface JustapkTestResult {
   version: string | null
   returncode?: number
   detail?: string | null
+  sources?: string[]
 }
 
 export interface ResolvedVersion {

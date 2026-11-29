@@ -10,6 +10,7 @@ import {
   ShieldCheckIcon,
 } from "lucide-react"
 import { useEffect, useState } from "react"
+import { QRCodeSVG } from "qrcode.react"
 import { toast } from "sonner"
 
 import { CopyButton } from "@/components/copy-button"
@@ -27,7 +28,7 @@ import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
 import { Textarea } from "@/components/ui/textarea"
 import { api, ApiError } from "@/lib/api"
-import { fmtDate, fmtRelative, shortHash } from "@/lib/format"
+import { fmtDate, fmtRelative, isLocalhostUrl, shortHash } from "@/lib/format"
 import type { RepoStatus, SettingsData } from "@/lib/types"
 
 export function RepoSettingsPage() {
@@ -38,6 +39,7 @@ export function RepoSettingsPage() {
   const [saving, setSaving] = useState(false)
   const [updating, setUpdating] = useState(false)
   const [updateLog, setUpdateLog] = useState<string | null>(null)
+  const [configChanged, setConfigChanged] = useState(false)
   const [form, setForm] = useState({
     repo_name: "",
     repo_description: "",
@@ -89,6 +91,7 @@ export function RepoSettingsPage() {
         repo_url: form.repo_url.trim(),
       })
       toast.success("リポジトリ設定を保存しました")
+      setConfigChanged(true)
       await load()
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "設定を保存できませんでした")
@@ -112,6 +115,7 @@ export function RepoSettingsPage() {
         toast.warning(message)
       } else {
         toast.success("fdroid update を実行しました")
+        setConfigChanged(false)
       }
       await load()
     } catch (error) {
@@ -130,6 +134,7 @@ export function RepoSettingsPage() {
       : repo.repo_url
     : ""
   const signingKeyPresent = repo?.keystore_present ?? repo?.signing_key_present ?? false
+  const localhostWarning = isLocalhostUrl(repo?.repo_url ?? form.repo_url)
 
   return (
     <div className="space-y-6">
@@ -154,6 +159,22 @@ export function RepoSettingsPage() {
       {error ? (
         <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
           {error}
+        </div>
+      ) : null}
+
+      {localhostWarning ? (
+        <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
+          repo URL が localhost / 127.0.0.1 を指しています。LAN 内の端末から接続できないため、サーバーの LAN IP またはホスト名に変更してください。
+        </div>
+      ) : null}
+
+      {configChanged ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-sm text-sky-800 dark:text-sky-200">
+          <span>設定変更を F-Droid の index に反映するには <code>fdroid update</code> を実行してください。</span>
+          <Button size="sm" onClick={() => void runUpdate()} disabled={updating}>
+            {updating ? <Loader2Icon className="animate-spin" /> : <FolderSyncIcon />}
+            今すぐ実行
+          </Button>
         </div>
       ) : null}
 
@@ -278,6 +299,11 @@ export function RepoSettingsPage() {
               ) : null}
             </div>
           </div>
+          {registrationUrl ? (
+            <div className="mt-4 flex justify-center rounded-xl border bg-white p-4">
+              <QRCodeSVG value={registrationUrl} size={176} level="M" fgColor="#111827" bgColor="#ffffff" />
+            </div>
+          ) : null}
           <p className="mt-3 text-xs leading-5 text-muted-foreground">
             クライアント側では <code>/repo</code> 配下を SPA fallback なしで静的配信する必要があります。HEAD / Range / ETag が維持されることを確認してください。
           </p>

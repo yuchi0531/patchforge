@@ -6,6 +6,8 @@
  */
 
 import type {
+  AppCatalogEntry,
+  AppCatalogResponse,
   AppItem,
   BuildAccepted,
   BuildCancelled,
@@ -344,9 +346,20 @@ export const api = {
       request<PatchSource>(`/sources/${id}`, { method: "PATCH", body: input }),
     refresh: (id: number) =>
       request<SourceRefreshResult>(`/sources/${id}/refresh`, { method: "POST" }),
+    delete: (id: number) =>
+      request<MessageResponse>(`/sources/${id}`, { method: "DELETE" }),
   },
 
   apps: {
+    catalog: async (
+      params: { source_id?: number; include_registered?: boolean } = {},
+      signal?: AbortSignal,
+    ): Promise<AppCatalogEntry[]> => {
+      const raw = await get<unknown>("/apps/catalog", params, signal)
+      if (Array.isArray(raw)) return raw as AppCatalogEntry[]
+      const response = raw as AppCatalogResponse
+      return Array.isArray(response.apps) ? response.apps : []
+    },
     list: async (signal?: AbortSignal) =>
       unwrapList<AppItem>(await get<unknown>("/apps", undefined, signal)),
     get: (id: number, signal?: AbortSignal) => get<AppItem>(`/apps/${id}`, undefined, signal),
@@ -358,6 +371,8 @@ export const api = {
       request<ResolveVersionsResponse>(`/apps/${id}/resolve-versions`, { method: "POST" }),
     verifyCert: (id: number) =>
       request<MessageResponse>(`/apps/${id}/verify-cert`, { method: "POST" }),
+    delete: (id: number) =>
+      request<MessageResponse>(`/apps/${id}`, { method: "DELETE" }),
   },
 
   patches: {
@@ -396,6 +411,8 @@ export const api = {
       normalizeOptions(
         await request<unknown>(`/profiles/${id}/options/reset`, { method: "POST" }),
       ),
+    delete: (id: number) =>
+      request<MessageResponse>(`/profiles/${id}`, { method: "DELETE" }),
   },
 
   builds: {

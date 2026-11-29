@@ -170,11 +170,12 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | GET/POST | `/api/sources` | URL 正規化（`github.com/o/r` → raw manifest） |
 | GET/PATCH/DELETE | `/api/sources/{id}` | |
 | POST | `/api/sources/{id}/refresh` | サービス未実装時は 200 `{service_available:false}` |
-| GET/POST | `/api/apps` | パッケージ重複は 409 |
+| GET/POST | `/api/apps` | パッケージ重複は 409。`display_name` / `supported_versions` / `required_input_type` はカタログから自動補完（明示指定が優先） |
+| GET | `/api/apps/catalog?source_id=&include_registered=` | パッチソースの最新バンドルから登録候補アプリ一覧（`{apps:[{package_name,display_name,required_input_type,patch_count,sources[],supported_versions[],registered,app_id}], count}`） |
 | GET/PATCH/DELETE | `/api/apps/{id}` | |
 | POST | `/api/apps/{id}/resolve-versions` | `{versions:[{version,version_code,experimental}]}` |
 | POST | `/api/apps/{id}/verify-cert` | 原本の証明書を `pinned_cert_sha256` に固定 |
-| GET | `/api/patches?source_id=&package=` | `{sources:[...]}`（既定で有効ソースのみ。`include_disabled=true` で含める） |
+| GET | `/api/patches?source_id=&package=` | `{sources:[...]}`（既定で有効ソースのみ。`package` 指定時は Universal(`*`) も含む。`include_disabled=true` / `include_universal=false` で制御） |
 | GET | `/api/patches/packages` | カタログ内パッケージ一覧 |
 | GET/POST | `/api/profiles` | 複数ソースは `acknowledged_multi_source=true` 必須（409） |
 | GET/PATCH/DELETE | `/api/profiles/{id}` | |
@@ -192,7 +193,7 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | GET | `/api/repo/settings` | repo 設定の実効値 + サービス有無 + 秘密フラグ（値は返さない） |
 | GET | `/api/scheduler/status` / `POST /api/scheduler/run` | run は `202` |
 | GET | `/api/scheduler/heartbeat` | worker の `worker-heartbeat.json` から `alive/status/pid/current_build_id` |
-| GET/PATCH | `/api/settings` | 許可キーのみ（未知キーは 422） |
+| GET/PATCH | `/api/settings` | 許可キーのみ（未知キーは 422）。`default_check_interval_minutes` 更新時は `scheduler.interval_minutes` も同時更新 |
 | GET | `/api/settings/schema` | 編集可能キーの一覧 |
 | POST | `/api/settings/justapk-test` | `justapk --version` の疎通確認 |
 | GET | `/api/health` | 死活・DB 疎通（認証なし） |

@@ -9,10 +9,22 @@ import {
   XCircleIcon,
 } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
+import { Link, useSearchParams } from "react-router-dom"
 import { toast } from "sonner"
 
 import { EmptyState, LoadingBlock } from "@/components/empty-state"
 import { PageHeader } from "@/components/page-header"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogMedia,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { StatusBadge, TriggerBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -85,10 +97,14 @@ function normalizeDetail(raw: unknown): BuildDetail {
 }
 
 export function BuildsPage() {
+  const [searchParams] = useSearchParams()
+  const statusParam = searchParams.get("status")
+  const buildIdParam = searchParams.get("build_id")
+  const openedQueryBuild = useRef<number | null>(null)
   const [builds, setBuilds] = useState<BuildItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [statusFilter, setStatusFilter] = useState("all")
+  const [statusFilter, setStatusFilter] = useState(statusParam ?? "all")
   const [triggerFilter, setTriggerFilter] = useState("all")
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [detail, setDetail] = useState<BuildDetail | null>(null)
@@ -96,6 +112,8 @@ export function BuildsPage() {
   const [logLoading, setLogLoading] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [busyId, setBusyId] = useState<number | null>(null)
+  const [cancelTarget, setCancelTarget] = useState<BuildItem | null>(null)
+  const [canceling, setCanceling] = useState(false)
   const logOffset = useRef(0)
   const logViewport = useRef<HTMLDivElement | null>(null)
 
@@ -119,6 +137,17 @@ export function BuildsPage() {
     return () => window.clearInterval(timer)
   }, [])
 
+  useEffect(() => {
+    if (statusParam) setStatusFilter(statusParam)
+  }, [statusParam])
+
+  useEffect(() => {
+    const id = Number(buildIdParam)
+    if (!id || openedQueryBuild.current === id) return
+    openedQueryBuild.current = id
+    void openDetailById(id)
+  }, [buildIdParam])
+
   async function openDetail(build: BuildItem) {
     setSelectedId(build.id)
     setDetail(null)
@@ -132,6 +161,26 @@ export function BuildsPage() {
       setDetail(normalized)
       if (normalized.logs.length) setLogs(normalized.logs)
       await fetchLogs(build.id, true)
+    } catch (error) {
+      toast.error(error instanceof ApiError ? error.message : "ビルド詳細を取得できませんでした")
+    } finally {
+      setLogLoading(false)
+    }
+  }
+
+  async function openDetailById(id: number) {
+    setSelectedId(id)
+    setDetail(null)
+    setLogs([])
+    logOffset.current = 0
+    setDialogOpen(true)
+    setLogLoading(true)
+    try {
+      const raw = await api.builds.get(id)
+      const normalized = normalizeDetail(raw)
+      setDetail(normalized)
+      if (normalized.logs.length) setLogs(normalized.logs)
+      await fetchLogs(id, true)
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "ビルド詳細を取得できませんでした")
     } finally {
@@ -186,15 +235,19 @@ export function BuildsPage() {
     return () => window.clearInterval(timer)
   }, [dialogOpen, selectedId, detail?.build.status])
 
-  async function cancelBuild(build: BuildItem) {
-    setBusyId(build.id)
+  async function cancelBuild() {
+    if (!cancelTarget) return
+    setCanceling(true)
+    setBusyId(cancelTarget.id)
     try {
-      await api.builds.cancel(build.id)
-      toast.success(`ビルド #${build.id} のキャンセルを要求しました`)
+      await api.builds.cancel(cancelTarget.id)
+      toast.success(`ビルド #${cancelTarget.id} のキャンセルを要求しました`)
+      setCancelTarget(null)
       await load()
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "キャンセルできませんでした")
     } finally {
+      setCanceling(false)
       setBusyId(null)
     }
   }
@@ -277,7 +330,7 @@ export function BuildsPage() {
                 <SelectContent>
                   <SelectItem value="all">すべての状態</SelectItem>
                   {["queued", "running", "fetching", "patching", "publishing", "published", "failed", "canceled"].map((status) => (
-                    <SelectItem key={status} value={status}>{status}</SelectItem>
+                    <SelectItem key={status} value={status}>{statusLabel(status)}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -363,7 +416,7 @@ export function BuildsPage() {
                               size="icon-sm"
                               title="キャンセル"
                               disabled={busyId === build.id}
-                              onClick={() => void cancelBuild(build)}
+                              onClick={() => setCancelTarget(build)}
                             >
                               {busyId === build.id ? <Loader2Icon className="animate-spin" /> : <XCircleIcon />}
                             </Button>
@@ -437,8 +490,16 @@ export function BuildsPage() {
                 </div>
 
                 {detail.build.error ? (
-                  <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
-                    {detail.build.error}
+                  <div className="space-y-2 rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2">
+                    <p className="text-sm text-red-700 dark:text-red-300">{detail.build.error}</p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" variant="outline" render={<Link to="/apps" />}>
+                        アプリ設定 / 手動アップロード
+                      </Button>
+                      <Button size="sm" variant="outline" render={<Link to={detail.build.app_id ? `/patches?app_id=${detail.build.app_id}` : "/patches"} />}>
+                        パッチ設定を確認
+                      </Button>
+                    </div>
                   </div>
                 ) : null}
 
@@ -508,6 +569,28 @@ export function BuildsPage() {
           </div>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={Boolean(cancelTarget)} onOpenChange={(open) => { if (!open) setCancelTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-amber-500/10 text-amber-600">
+              <XCircleIcon />
+            </AlertDialogMedia>
+            <AlertDialogTitle>ビルドをキャンセル</AlertDialogTitle>
+            <AlertDialogDescription>
+              ビルド #{cancelTarget?.id} をキャンセルします。実行中のパッチ処理はプロセスグループごと停止されます。
+              続行しますか？
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>戻る</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void cancelBuild()} disabled={canceling}>
+              {canceling ? <Loader2Icon className="animate-spin" /> : null}
+              キャンセルする
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

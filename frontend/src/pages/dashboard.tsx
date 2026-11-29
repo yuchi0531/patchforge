@@ -12,6 +12,8 @@ import {
   SparklesIcon,
 } from "lucide-react"
 import { useEffect, useState } from "react"
+import { Link, useNavigate } from "react-router-dom"
+import { QRCodeSVG } from "qrcode.react"
 
 import { CopyButton } from "@/components/copy-button"
 import { EmptyState } from "@/components/empty-state"
@@ -39,7 +41,7 @@ import {
   buildPackageName,
   fmtDate,
   fmtRelative,
-  shortHash,
+  isLocalhostUrl,
   statusLabel,
 } from "@/lib/format"
 import type {
@@ -51,12 +53,14 @@ import type {
 import { toast } from "sonner"
 
 export function DashboardPage() {
+  const navigate = useNavigate()
   const [builds, setBuilds] = useState<BuildItem[]>([])
   const [scheduledBuilds, setScheduledBuilds] = useState<BuildItem[]>([])
   const [failedBuilds, setFailedBuilds] = useState<BuildItem[]>([])
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null)
   const [repo, setRepo] = useState<RepoStatus | null>(null)
   const [apps, setApps] = useState<AppItem[]>([])
+  const [sourceCount, setSourceCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -71,6 +75,7 @@ export function DashboardPage() {
       api.scheduler.status(),
       api.repo.status(),
       api.apps.list(),
+      api.sources.list(),
     ])
     if (results[0].status === "fulfilled") setBuilds(results[0].value)
     if (results[1].status === "fulfilled") {
@@ -86,6 +91,7 @@ export function DashboardPage() {
     if (results[3].status === "fulfilled") setScheduler(results[3].value)
     if (results[4].status === "fulfilled") setRepo(results[4].value)
     if (results[5].status === "fulfilled") setApps(results[5].value)
+    if (results[6].status === "fulfilled") setSourceCount(results[6].value.length)
 
     const failures = results.filter((result) => result.status === "rejected")
     if (failures.length === results.length) {
@@ -149,6 +155,14 @@ export function DashboardPage() {
       ? `${repoBase}${repoBase.includes("?") ? "&" : "?"}fingerprint=${fingerprint}`
       : repoBase
     : ""
+  const localhostWarning = isLocalhostUrl(repoBase)
+  const setupSteps = [
+    { label: "1. ソース追加", detail: "GitHub / manifest URL を登録", done: sourceCount > 0, to: "/sources" },
+    { label: "2. アプリ登録", detail: "カタログから選択", done: apps.length > 0, to: "/apps" },
+    { label: "3. パッチ選択 & ビルド", detail: "プロファイルを保存して実行", done: builds.length > 0, to: "/patches" },
+    { label: "4. F-Droid 登録", detail: "fingerprint 付き URL を配布", done: Boolean(fingerprint && repo?.initialized), to: "/repository" },
+  ]
+  const setupComplete = setupSteps.every((step) => step.done)
 
   return (
     <div className="space-y-6">
@@ -176,15 +190,66 @@ export function DashboardPage() {
         </div>
       ) : null}
 
+      {!loading && !setupComplete ? (
+        <Card className="border-primary/15 bg-primary/[0.03]">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <SparklesIcon className="size-4 text-primary" />
+              PatchForge セットアップ
+            </CardTitle>
+            <CardDescription>上から順に進めると、パッチ済み APK を F-Droid で配布できます。</CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              {setupSteps.map((step) => (
+                <Link
+                  key={step.label}
+                  to={step.to}
+                  className={`rounded-xl border px-3 py-3 transition-colors hover:bg-muted/40 ${
+                    step.done
+                      ? "border-emerald-500/25 bg-emerald-500/5"
+                      : "border-border bg-background"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium">{step.label}</span>
+                    {
+                      step.done ? (
+                        <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">完了</span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">未完了</span>
+                      )
+                    }
+                  </div>
+                  <p className="mt-1 text-[11px] leading-5 text-muted-foreground">{step.detail}</p>
+                </Link>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
+
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard
-          icon={ActivityIcon}
-          label="直近ビルド"
-          value={latest ? statusLabel(latest.status) : "—"}
-          hint={latest ? `#${latest.id} / ${fmtRelative(latest.created_at ?? latest.started_at)}` : "ビルド履歴はまだありません"}
-          tone={latest?.status === "failed" ? "bad" : latest?.status === "published" ? "good" : "neutral"}
-          footer={latest ? <StatusBadge status={latest.status} /> : null}
-        />
+        {latest ? (
+          <Link to={`/builds?build_id=${latest.id}`} className="block">
+            <StatCard
+              icon={ActivityIcon}
+              label="直近ビルド"
+              value={statusLabel(latest.status)}
+              hint={`#${latest.id} / ${fmtRelative(latest.created_at ?? latest.started_at)}`}
+              tone={latest.status === "failed" ? "bad" : latest.status === "published" ? "good" : "neutral"}
+              footer={<StatusBadge status={latest.status} />}
+            />
+          </Link>
+        ) : (
+          <StatCard
+            icon={ActivityIcon}
+            label="直近ビルド"
+            value="—"
+            hint="ビルド履歴はまだありません"
+            tone="neutral"
+          />
+        )}
         <StatCard
           icon={CalendarClockIcon}
           label="次回自動チェック"
@@ -192,13 +257,20 @@ export function DashboardPage() {
           hint={scheduler?.interval_minutes ? `${scheduler.interval_minutes} 分間隔 / ${monitoredApps} アプリ監視中` : "スケジューラ状態を取得できません"}
           tone="info"
         />
-        <StatCard
-          icon={CircleAlertIcon}
-          label="失敗ビルド"
-          value={failedBuilds.length}
-          hint={failedBuilds.length ? `最新: #${failedBuilds[0].id} ${shortHash(failedBuilds[0].error, 12)}` : "失敗はありません"}
-          tone={failedBuilds.length ? "bad" : "good"}
-        />
+        {failedBuilds.length ? (
+          <Link to="/builds?status=failed" className="block">
+            <StatCard
+              icon={CircleAlertIcon}
+              label="失敗ビルド"
+              value={failedBuilds.length}
+              hint={`最新: #${failedBuilds[0].id}`}
+              tone="bad"
+              footer={<p className="line-clamp-2 text-xs leading-5 text-red-700 dark:text-red-300">{failedBuilds[0].error || "詳細を確認してください"}</p>}
+            />
+          </Link>
+        ) : (
+          <StatCard icon={CircleAlertIcon} label="失敗ビルド" value={0} hint="失敗はありません" tone="good" />
+        )}
         <StatCard
           icon={PackageCheckIcon}
           label="監視中アプリ"
@@ -215,7 +287,7 @@ export function DashboardPage() {
               <CardTitle>最近のビルド</CardTitle>
               <CardDescription>手動・自動を含む直近の実行履歴</CardDescription>
             </div>
-            <Button variant="ghost" size="sm" render={<a href="/builds" />}>
+            <Button variant="ghost" size="sm" render={<Link to="/builds" />}>
               すべて表示
               <ArrowUpRightIcon />
             </Button>
@@ -242,7 +314,11 @@ export function DashboardPage() {
                 </TableHeader>
                 <TableBody>
                   {builds.slice(0, 7).map((build) => (
-                    <TableRow key={build.id}>
+                    <TableRow
+                      key={build.id}
+                      className="cursor-pointer"
+                      onClick={() => navigate(`/builds?build_id=${build.id}`)}
+                    >
                       <TableCell className="pl-4 font-mono text-xs">#{build.id}</TableCell>
                       <TableCell>
                         <div className="font-medium">{buildPackageName(build)}</div>
@@ -286,6 +362,18 @@ export function DashboardPage() {
               </div>
             </div>
 
+            {localhostWarning ? (
+              <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] leading-5 text-amber-800 dark:text-amber-200">
+                repo URL が localhost / 127.0.0.1 を指しています。LAN 内の端末から接続できないため、サーバーの LAN IP またはホスト名に変更してください。
+              </div>
+            ) : null}
+
+            {registrationUrl ? (
+              <div className="flex justify-center rounded-xl border bg-white p-4">
+                <QRCodeSVG value={registrationUrl} size={148} level="M" fgColor="#111827" bgColor="#ffffff" />
+              </div>
+            ) : null}
+
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div className="rounded-lg border p-3">
                 <p className="text-xs text-muted-foreground">Fingerprint</p>
@@ -306,7 +394,7 @@ export function DashboardPage() {
             <Button
               variant="outline"
               className="w-full"
-              render={<a href="/repository" />}
+              render={<Link to="/repository" />}
             >
               <ExternalLinkIcon />
               リポジトリ設定を開く
@@ -341,7 +429,11 @@ export function DashboardPage() {
               </TableHeader>
               <TableBody>
                 {scheduledBuilds.slice(0, 5).map((build) => (
-                  <TableRow key={build.id}>
+                  <TableRow
+                    key={build.id}
+                    className="cursor-pointer"
+                    onClick={() => navigate(`/builds?build_id=${build.id}`)}
+                  >
                     <TableCell className="pl-4 font-mono text-xs">#{build.id}</TableCell>
                     <TableCell>{buildPackageName(build)}</TableCell>
                     <TableCell className="text-xs">{build.upstream_version_name ?? "—"}</TableCell>

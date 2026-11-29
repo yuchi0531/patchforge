@@ -263,6 +263,123 @@ def enrich_options(session: Session, payload: list) -> list:
     return enriched
 
 
+def _source_lookup_for_entries(session: Session, sources: list[PatchSource]) -> dict[str, int]:
+    """Map ``meta.source`` values (mpp paths / source names / ``source-<id>``) to ids."""
+    mapping: dict[str, int] = {}
+    for source in sources:
+        source_id = int(source.id)
+        mapping[f"source-{source_id}"] = source_id
+        if source.name:
+            mapping[source.name.strip().lower()] = source_id
+        bundles = session.exec(
+            select(PatchBundle)
+            .where(PatchBundle.source_id == source_id)
+            .order_by(PatchBundle.id.desc())  # type: ignore[arg-type]
+        ).all()
+        for bundle in bundles:
+            if bundle.mpp_path:
+                mapping[str(bundle.mpp_path)] = source_id
+    return mapping
+
+
+def _entry_source_id(entry: Any, mapping: dict[str, int]) -> int | None:
+    """Resolve which source an ``options.json`` entry belongs to."""
+    if not isinstance(entry, dict):
+        return None
+    meta = entry.get("meta") if isinstance(entry.get("meta"), dict) else {}
+    for candidate in (entry.get("source_id"), meta.get("source_id")):
+        if candidate is None or candidate == "":
+            continue
+        try:
+            return int(candidate)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+    raw = str(meta.get("source") or "").strip()
+    if not raw:
+        return None
+    if raw in mapping:
+        return mapping[raw]
+    lowered = raw.lower()
+    if lowered in mapping:
+        return mapping[lowered]
+    if lowered.startswith("source-"):
+        tail = lowered.split("-", 1)[1]
+        if tail.isdigit():
+            candidate_id = int(tail)
+            if candidate_id in set(mapping.values()):
+                return candidate_id
+    return None
+
+
+def _defaults_by_source(
+    session: Session,
+    app_row: App,
+    sources: list[PatchSource],
+) -> dict[int, dict]:
+    defaults = build_default_options(session, app_row, sources)
+    return {
+        int(entry["meta"]["source_id"]): entry
+        for entry in defaults
+        if isinstance(entry, dict) and isinstance(entry.get("meta"), dict)
+    }
+
+
+def _assemble_entries(
+    base_entries: list,
+    sources: list[PatchSource],
+    defaults: dict[int, dict],
+    mapping: dict[str, int],
+) -> list[dict]:
+    """Keep one entry per enabled source (existing selection first, defaults otherwise)."""
+    allowed = {int(source.id) for source in sources}
+    kept: dict[int, dict] = {}
+    for entry in base_entries:
+        source_id = _entry_source_id(entry, mapping)
+        if source_id is None or source_id not in allowed or source_id in kept:
+            continue
+        kept[source_id] = entry
+    merged: list[dict] = []
+    for source in sources:
+        source_id = int(source.id)
+        chosen = kept.get(source_id) or defaults.get(source_id)
+        if chosen is not None:
+            merged.append(chosen)
+    return merged
+
+
+def merge_options_for_sources(
+    session: Session,
+    settings,  # noqa: ANN001
+    profile: Profile,
+    app_row: App,
+    sources: list[PatchSource],
+) -> list[dict]:
+    """Re-align ``options.json`` after ``enabled_sources`` changed.
+
+    - retained sources keep the user's selection exactly as saved,
+    - newly added sources get their catalogue defaults (CLI ``options-create``
+      semantics when the services layer is available),
+    - removed sources' entries are dropped.
+    """
+    existing = read_options(profile)
+    mapping = _source_lookup_for_entries(session, sources)
+    defaults = _defaults_by_source(session, app_row, sources)
+
+    result = call(
+        ["app.services.sources.sync_options", "app.services.sources.initialize_options"],
+        session,
+        profile,
+        settings,
+    )
+    if result.ok and isinstance(result.value, list) and result.value:
+        base_entries = result.value
+    else:
+        base_entries = existing
+    merged = _assemble_entries(base_entries, sources, defaults, mapping)
+    write_options(settings, profile, merged)
+    return merged
+
+
 def _normalize_options_body(body: Any) -> list:
     if isinstance(body, dict):
         for key in ("options", "bundles", "patches"):
@@ -343,6 +460,7 @@ def update_profile(
     row = _find_profile(session, profile_id)
     data = payload.model_dump(exclude_unset=True)
 
+    source_rows: list[PatchSource] | None = None
     if "enabled_sources" in data and data["enabled_sources"] is not None:
         source_rows = validate_sources(session, data["enabled_sources"])
         acknowledged = bool(data.get("acknowledged_multi_source", row.acknowledged_multi_source))
@@ -357,6 +475,18 @@ def update_profile(
     session.add(row)
     session.commit()
     session.refresh(row)
+
+    if source_rows is not None:
+        # Re-align options.json: keep user choices, add new defaults, drop removed.
+        try:
+            app_row = _find_app(session, row.app_id)
+            merge_options_for_sources(session, settings, row, app_row, source_rows)
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+        except Exception:  # noqa: BLE001 - the profile update itself stays valid
+            logger.warning("options merge failed for profile %s", row.id, exc_info=True)
+
     return _to_read(session, row)
 
 

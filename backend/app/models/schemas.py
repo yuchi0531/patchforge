@@ -181,6 +181,7 @@ class PatchRead(BaseSchema):
     default: bool = False
     package_name: str
     apk_file_type: str | None = None
+    app_display_name: str | None = None
     options: list[dict] = Field(default_factory=list)
     compatible_versions: list[str] = Field(default_factory=list)
     targets: list[dict] = Field(default_factory=list)
@@ -197,8 +198,10 @@ class PatchRead(BaseSchema):
         targets: list[dict] = [{"version": version} for version in versions]
         return cls(
             name=row.patch_name,
+            description=row.description,
             default=bool(row.default_enabled),
             category=row.category,
+            app_display_name=row.app_display_name,
             package_name=row.package_name,
             apk_file_type=row.apk_file_type,
             options=[opt for opt in options if isinstance(opt, dict)],
@@ -388,6 +391,29 @@ class AppRead(BaseSchema):
             auto_patch=bool(row.auto_patch),
             profile_count=profile_count,
         )
+
+
+class AppCatalogSourceEntry(BaseSchema):
+    source_id: int
+    source_name: str
+    bundle_version: str
+    patch_count: int
+
+
+class AppCatalogEntry(BaseSchema):
+    package_name: str
+    display_name: str
+    required_input_type: str  # "APK" | "APKM"
+    patch_count: int
+    sources: list[AppCatalogSourceEntry] = Field(default_factory=list)
+    supported_versions: list[str] = Field(default_factory=list)
+    registered: bool = False
+    app_id: int | None = None
+
+
+class AppCatalogResponse(BaseSchema):
+    apps: list[AppCatalogEntry] = Field(default_factory=list)
+    count: int = 0
 
 
 class OriginalApkRead(BaseSchema):
@@ -787,6 +813,9 @@ __all__ = [
     "ResolvedVersion",
     "ResolveVersionsResponse",
     "AppRead",
+    "AppCatalogSourceEntry",
+    "AppCatalogEntry",
+    "AppCatalogResponse",
     "OriginalApkRead",
     "OriginalUploadResponse",
     "ProfileBase",

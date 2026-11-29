@@ -66,6 +66,8 @@ class PatchCatalog(SQLModel, table=True):
     bundle_id: int = Field(foreign_key="patch_bundle.id", index=True)
     package_name: str = Field(index=True, max_length=255)
     patch_name: str = Field(max_length=300)
+    description: Optional[str] = Field(default=None)
+    app_display_name: Optional[str] = Field(default=None, max_length=128)
     category: Optional[str] = Field(default=None, max_length=100)
     default_enabled: bool = Field(default=False)
     options_json: str = Field(default="[]")  # options[] schema from patches-list.json

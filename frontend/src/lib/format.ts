@@ -198,3 +198,9 @@ export function buildPackageName(build: {
 }): string {
   return build.package_name || build.app_package || (build.app_id ? `app #${build.app_id}` : "—")
 }
+
+
+export function isLocalhostUrl(value?: string | null): boolean {
+  if (!value) return false
+  return /localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]/i.test(value)
+}

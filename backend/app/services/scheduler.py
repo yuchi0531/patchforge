@@ -31,7 +31,12 @@ from .patcher import file_sha256
 
 DEFAULT_INTERVAL_MINUTES = 360  # SPEC: 既定 6h
 LAST_SCAN_SETTING = "scheduler_last_scan"
-INTERVAL_SETTING = "scheduler_interval_minutes"
+# Keys written by PATCH /api/settings (app/core/setting_keys.py).
+SCHEDULER_INTERVAL_SETTING = "scheduler.interval_minutes"
+DEFAULT_CHECK_INTERVAL_SETTING = "default_check_interval_minutes"
+# Legacy/flat key kept for existing databases and older API payloads.
+LEGACY_INTERVAL_SETTING = "scheduler_interval_minutes"
+INTERVAL_SETTING = LEGACY_INTERVAL_SETTING
 ACTIVE_STATUSES = ("queued", "running", "fetching", "patching", "publishing")
 TERMINAL_STATUSES = ("published", "failed", "canceled")
 
@@ -66,10 +71,33 @@ def set_setting(session: Session, key: str, value: Any, *, commit: bool = False)
     return row
 
 
+def _interval_value(session: Session, keys: Sequence[str]) -> Any:
+    for key in keys:
+        value = get_setting(session, key, None)
+        if value is not None:
+            return value
+    return None
+
+
 def scheduler_interval_minutes(session: Session, default: int = DEFAULT_INTERVAL_MINUTES) -> int:
-    value = get_setting(session, INTERVAL_SETTING, None)
+    """Scan cadence (``scheduler.interval_minutes`` first; SPEC default 6h)."""
+    value = _interval_value(
+        session, (SCHEDULER_INTERVAL_SETTING, LEGACY_INTERVAL_SETTING)
+    )
     if value is None:
         configured = getattr(core_settings(), "scheduler_interval_minutes", None)
+        value = configured if configured is not None else default
+    try:
+        return max(5, int(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def default_check_interval_minutes(session: Session, default: int = DEFAULT_INTERVAL_MINUTES) -> int:
+    """Per-source update check interval (``default_check_interval_minutes``)."""
+    value = _interval_value(session, (DEFAULT_CHECK_INTERVAL_SETTING,))
+    if value is None:
+        configured = getattr(core_settings(), "default_check_interval_minutes", None)
         value = configured if configured is not None else default
     try:
         return max(5, int(value))
@@ -254,9 +282,17 @@ def is_source_due(
         last = last.replace(tzinfo=timezone.utc)
     minutes = getattr(source, "check_interval_minutes", None)
     try:
-        interval = int(minutes) if minutes else default_interval_minutes
+        source_minutes = int(minutes) if minutes else None
     except (TypeError, ValueError):
+        source_minutes = None
+    # The model defaults ``check_interval_minutes`` to 360, which is
+    # indistinguishable from "no override".  Treat the default value as such so
+    # that the global ``default_check_interval_minutes`` setting actually
+    # applies; any other value is a per-source override.
+    if source_minutes is None or source_minutes == DEFAULT_INTERVAL_MINUTES:
         interval = default_interval_minutes
+    else:
+        interval = source_minutes
     return current - last >= timedelta(minutes=max(5, interval))
 
 
@@ -315,7 +351,7 @@ async def scan_once(
     started = now or datetime.now(timezone.utc)
     report = ScanReport(started_at=started)
 
-    interval_minutes = default_interval_minutes or scheduler_interval_minutes(session)
+    check_interval_minutes = default_interval_minutes or default_check_interval_minutes(session)
     apps = session.exec(select(App).where(App.enabled == True)).all()  # noqa: E712
     report.apps_scanned = len(apps)
 
@@ -360,7 +396,7 @@ async def scan_once(
                     if not getattr(source, "enabled", True):
                         continue
                     if not force_refresh and not is_source_due(
-                        source, now=started, default_interval_minutes=interval_minutes
+                        source, now=started, default_interval_minutes=check_interval_minutes
                     ):
                         continue
                     refreshed.add(source_id)
@@ -499,6 +535,7 @@ def scheduler_status(session: Session, *, now: datetime | None = None) -> dict:
         last_run_at = last_scan.get("finished_at") or last_scan.get("started_at")
     return {
         "interval_minutes": scheduler_interval_minutes(session),
+        "default_check_interval_minutes": default_check_interval_minutes(session),
         "next_check_at": next_check_at(session, now=current).isoformat(),
         "last_run_at": last_run_at,
         "monitored_apps": len(apps),
@@ -514,7 +551,7 @@ def due_source_ids(
     now: datetime | None = None,
     default_interval_minutes: int | None = None,
 ) -> list[int]:
-    interval = default_interval_minutes or scheduler_interval_minutes(session)
+    interval = default_interval_minutes or default_check_interval_minutes(session)
     rows = session.exec(select(PatchSource).where(PatchSource.enabled == True)).all()  # noqa: E712
     return [
         int(source.id or 0)

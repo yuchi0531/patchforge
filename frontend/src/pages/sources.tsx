@@ -7,6 +7,7 @@ import {
   RadioTowerIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
+  Trash2Icon,
 } from "lucide-react"
 import { useEffect, useState } from "react"
 import { toast } from "sonner"
@@ -14,6 +15,17 @@ import { toast } from "sonner"
 import { EmptyState, LoadingBlock } from "@/components/empty-state"
 import { PageHeader } from "@/components/page-header"
 import { StatusBadge } from "@/components/status-badge"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogMedia,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import {
   Card,
@@ -98,6 +110,8 @@ export function SourcesPage() {
   const [saving, setSaving] = useState(false)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<PatchSource | null>(null)
+  const [deleting, setDeleting] = useState(false)
 
   async function load() {
     try {
@@ -156,7 +170,7 @@ export function SourcesPage() {
       } else {
         const sourceUrl = form.url.trim()
         const manifestOnly = isManifestUrl(sourceUrl, form.kind)
-        await api.sources.create({
+        const created = await api.sources.create({
           name: form.name.trim() || deriveSourceName(sourceUrl),
           kind: form.kind,
           repo_url: manifestOnly ? null : sourceUrl,
@@ -165,7 +179,11 @@ export function SourcesPage() {
           check_interval_minutes: Number.isFinite(interval) ? interval : 360,
           enabled: true,
         })
-        toast.success("パッチソースを追加しました")
+        toast.success("パッチソースを追加しました。カタログを取得します...")
+        setDialogOpen(false)
+        await load()
+        await refresh(created)
+        return
       }
       setDialogOpen(false)
       await load()
@@ -232,6 +250,21 @@ export function SourcesPage() {
       toast.error(err instanceof ApiError ? err.message : "接続テスト / リフレッシュに失敗しました")
     } finally {
       setBusyId(null)
+    }
+  }
+
+  async function deleteSource() {
+    if (!deleteTarget) return
+    setDeleting(true)
+    try {
+      await api.sources.delete(deleteTarget.id)
+      toast.success(`${deleteTarget.name || `source #${deleteTarget.id}`} を削除しました`)
+      setDeleteTarget(null)
+      await load()
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "ソースを削除できませんでした")
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -307,8 +340,10 @@ export function SourcesPage() {
                       </TableCell>
                       <TableCell>
                         <Select value={source.channel} onValueChange={(value) => { if (value) void changeChannel(source, value) }}>
-                          <SelectTrigger className="h-7 w-[92px]">
-                            <SelectValue />
+                          <SelectTrigger className="h-7 w-[100px]">
+                            <SelectValue>
+                              {(value) => value === "dev" ? "dev（開発版）" : "stable（安定版）"}
+                            </SelectValue>
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value="stable">stable</SelectItem>
@@ -352,6 +387,9 @@ export function SourcesPage() {
                           </Button>
                           <Button variant="ghost" size="icon-sm" title="編集" onClick={() => openEdit(source)}>
                             <PencilIcon />
+                          </Button>
+                          <Button variant="ghost" size="icon-sm" title="削除" onClick={() => setDeleteTarget(source)}>
+                            <Trash2Icon />
                           </Button>
                         </div>
                       </TableCell>
@@ -435,7 +473,36 @@ export function SourcesPage() {
               </div>
               {editing ? (
                 <p className="text-xs text-muted-foreground">URL を変更する場合は新規ソースとして追加してください。</p>
-              ) : null}
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-xs text-muted-foreground">プリセット:</p>
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      { label: "MorpheApp/morphe-patches", url: "MorpheApp/morphe-patches", kind: "github", channel: "stable" as const },
+                      { label: "crimera/piko", url: "crimera/piko", kind: "github", channel: "stable" as const },
+                    ].map((preset) => (
+                      <Button
+                        key={preset.url}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          setForm({
+                            ...form,
+                            name: preset.label,
+                            url: preset.url,
+                            kind: preset.kind,
+                            channel: preset.channel,
+                          })
+                        }
+                      >
+                        <GitBranchIcon />
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
             <div className="grid gap-4 sm:grid-cols-3">
               <div className="space-y-2">
@@ -459,12 +526,12 @@ export function SourcesPage() {
                 <Select value={form.channel} onValueChange={(value) => setForm({ ...form, channel: value === "dev" ? "dev" : "stable" })}>
                   <SelectTrigger className="w-full">
                     <SelectValue>
-                      {(value) => ({ github: "GitHub", gitlab: "GitLab", codeberg: "Codeberg", manifest: "Manifest" }[String(value)] ?? String(value))}
+                      {(value) => value === "dev" ? "dev（開発版）" : "stable（安定版）"}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="stable">stable</SelectItem>
-                    <SelectItem value="dev">dev</SelectItem>
+                    <SelectItem value="stable">stable（安定版）</SelectItem>
+                    <SelectItem value="dev">dev（開発版）</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -491,6 +558,28 @@ export function SourcesPage() {
           </form>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(open) => { if (!open) setDeleteTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-red-500/10 text-red-600">
+              <Trash2Icon />
+            </AlertDialogMedia>
+            <AlertDialogTitle>パッチソースを削除</AlertDialogTitle>
+            <AlertDialogDescription>
+              {deleteTarget?.name || deleteTarget?.manifest_url} を削除します。取得済みバンドル・カタログも削除され、
+              このソースを使うプロファイルはビルドできなくなります。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>キャンセル</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void deleteSource()} disabled={deleting}>
+              {deleting ? <Loader2Icon className="animate-spin" /> : null}
+              削除する
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

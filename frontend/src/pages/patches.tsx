@@ -9,10 +9,13 @@ import {
   RotateCcwIcon,
   SaveIcon,
   SearchIcon,
+  Settings2Icon,
   SlidersHorizontalIcon,
   SparklesIcon,
+  Trash2Icon,
 } from "lucide-react"
 import { useEffect, useMemo, useState } from "react"
+import { Link, useNavigate, useSearchParams } from "react-router-dom"
 import { toast } from "sonner"
 
 import { EmptyState, LoadingBlock } from "@/components/empty-state"
@@ -71,6 +74,7 @@ import type {
 type PatchRow = {
   name: string
   description: string
+  packageName: string
   category: string
   defaultEnabled: boolean
   enabled: boolean
@@ -99,7 +103,19 @@ type PendingMultiSource = {
   sourceIds: number[]
 }
 
+function cloneRows(rows: Record<number, PatchRow[]>): Record<number, PatchRow[]> {
+  return JSON.parse(JSON.stringify(rows)) as Record<number, PatchRow[]>
+}
+
+function rowSignature(row: PatchRow): string {
+  return JSON.stringify({ enabled: row.enabled, values: row.values })
+}
+
 export function PatchesPage() {
+  const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const appIdParam = searchParams.get("app_id")
+  const requestedAppId = appIdParam ? Number(appIdParam) : null
   const [apps, setApps] = useState<AppItem[]>([])
   const [sources, setSources] = useState<PatchSource[]>([])
   const [profiles, setProfiles] = useState<ProfileItem[]>([])
@@ -107,10 +123,12 @@ export function PatchesPage() {
   const [profile, setProfile] = useState<ProfileItem | null>(null)
   const [options, setOptions] = useState<OptionsBundle[]>([])
   const [patchRows, setPatchRows] = useState<Record<number, PatchRow[]>>({})
+  const [baselineRows, setBaselineRows] = useState<Record<number, PatchRow[]>>({})
   const [selectedSources, setSelectedSources] = useState<number[]>([])
   const [activeSource, setActiveSource] = useState("")
   const [search, setSearch] = useState("")
   const [category, setCategory] = useState("all")
+  const [stateFilter, setStateFilter] = useState("all")
   const [expanded, setExpanded] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [profileLoading, setProfileLoading] = useState(false)
@@ -129,6 +147,11 @@ export function PatchesPage() {
   const [pendingMulti, setPendingMulti] = useState<PendingMultiSource | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
   const [baseError, setBaseError] = useState<string | null>(null)
+  const [pendingProfileImpact, setPendingProfileImpact] = useState<number | null | undefined>(undefined)
+  const [editProfile, setEditProfile] = useState<{ name: string; output_package_id: string } | null>(null)
+  const [deleteProfileOpen, setDeleteProfileOpen] = useState(false)
+  const [deletingProfile, setDeletingProfile] = useState(false)
+  const [creatingDefault, setCreatingDefault] = useState(false)
 
   async function loadBase() {
     const [appsResult, sourcesResult, profilesResult] = await Promise.allSettled([
@@ -140,8 +163,11 @@ export function PatchesPage() {
     if (sourcesResult.status === "fulfilled") setSources(sourcesResult.value)
     if (profilesResult.status === "fulfilled") {
       setProfiles(profilesResult.value)
-      if (!selectedProfileId && profilesResult.value.length) {
-        setSelectedProfileId(profilesResult.value[0].id)
+      if (requestedAppId) {
+        const match = profilesResult.value.find((item) => item.app_id === requestedAppId)
+        setSelectedProfileId(match?.id ?? null)
+      } else {
+        setSelectedProfileId((current) => current ?? profilesResult.value[0]?.id ?? null)
       }
     }
     const failures = [appsResult, sourcesResult, profilesResult].filter(
@@ -158,12 +184,13 @@ export function PatchesPage() {
 
   useEffect(() => {
     void loadBase()
-  }, [])
+  }, [requestedAppId])
 
   useEffect(() => {
     if (!selectedProfileId) {
       setProfile(null)
       setPatchRows({})
+      setBaselineRows({})
       setOptions([])
       setSelectedSources([])
       return
@@ -186,24 +213,39 @@ export function PatchesPage() {
   async function loadProfile(id: number) {
     const profileData = await api.profiles.get(id)
     const sourceIds = asNumberArray(profileData.enabled_sources ?? profileData.enabled_sources_json)
-    const app = apps.find((item) => item.id === profileData.app_id)
-    const [optionsResult, catalogResult] = await Promise.allSettled([
+    const [sourceResult, appResult, optionsResult] = await Promise.allSettled([
+      api.sources.list(),
+      api.apps.get(profileData.app_id),
       api.profiles.options(id),
-      app ? api.patches.catalog({ package: app.package_name }) : Promise.resolve({ sources: [] }),
     ])
+    const sourceList = sourceResult.status === "fulfilled" ? sourceResult.value : []
+    const appData = appResult.status === "fulfilled" ? appResult.value : null
+    if (sourceResult.status === "fulfilled") setSources(sourceList)
+    if (appData) {
+      setApps((current) => {
+        const others = current.filter((item) => item.id !== appData.id)
+        return [...others, appData].sort((a, b) =>
+          (a.display_name || a.package_name).localeCompare(b.display_name || b.package_name),
+        )
+      })
+    }
+    const catalogPackage = appData?.package_name ?? profileData.package_name
+    const catalogData = catalogPackage
+      ? await api.patches.catalog({ package: catalogPackage }).catch(() => ({ sources: [] }))
+      : { sources: [] }
     const optionBundles = optionsResult.status === "fulfilled" ? optionsResult.value : []
-    const catalogData = catalogResult.status === "fulfilled" ? catalogResult.value : { sources: [] }
-    const rows = buildPatchRows(sourceIds, sources, catalogData, optionBundles)
+    const rows = buildPatchRows(sourceIds, sourceList, catalogData, optionBundles)
     setProfile(profileData)
     setSelectedSources(sourceIds)
     setOptions(optionBundles)
     setPatchRows(rows)
+    setBaselineRows(cloneRows(rows))
     setActiveSource(sourceIds[0] ? String(sourceIds[0]) : "")
     setExpanded(null)
     setCategory("all")
+    setStateFilter("all")
     setSearch("")
   }
-
   function buildPatchRows(
     sourceIds: number[],
     sourceList: PatchSource[],
@@ -256,6 +298,7 @@ export function PatchesPage() {
         rows.push({
           name: patch.name,
           description: patch.description,
+          packageName: patch.package_name || "",
           category: patch.category || "Uncategorized",
           defaultEnabled: patch.default,
           enabled: selection ? selection.enabled : patch.default,
@@ -276,6 +319,7 @@ export function PatchesPage() {
           rows.push({
             name,
             description: "",
+            packageName: "",
             category: "Uncategorized",
             defaultEnabled: true,
             enabled: selection.enabled,
@@ -293,7 +337,7 @@ export function PatchesPage() {
   async function reloadCurrentProfile() {
     if (selectedProfileId) {
       await loadProfile(selectedProfileId)
-      updateProfileInList(selectedProfileId)
+      await updateProfileInList(selectedProfileId)
     }
   }
 
@@ -304,8 +348,8 @@ export function PatchesPage() {
     if (current) setProfile(current)
   }
 
-  function openCreateDialog() {
-    const firstApp = apps[0]
+  function openCreateDialog(appId?: number) {
+    const firstApp = appId ? apps.find((item) => item.id === appId) : apps[0]
     const firstSources = sources.filter((source) => source.enabled).slice(0, 1).map((source) => source.id)
     setProfileForm({
       app_id: String(firstApp?.id ?? ""),
@@ -316,6 +360,39 @@ export function PatchesPage() {
       force: false,
     })
     setCreateOpen(true)
+  }
+
+  async function createDefaultProfileForApp(appId: number) {
+    const app = apps.find((item) => item.id === appId)
+    if (!app) {
+      toast.error("対象アプリが見つかりません")
+      return
+    }
+    const enabledSource = sources.find((source) => source.enabled)
+    if (!enabledSource) {
+      toast.error("先にパッチソースを追加・有効化してください")
+      return
+    }
+    setCreatingDefault(true)
+    try {
+      const created = await api.profiles.create({
+        app_id: appId,
+        name: "default",
+        enabled_sources: [enabledSource.id],
+        acknowledged_multi_source: false,
+        output_package_id: `${app.package_name}.patched`,
+        auto_apply: false,
+        force: false,
+      })
+      toast.success("デフォルトプロファイルを作成しました")
+      const list = await api.profiles.list()
+      setProfiles(list)
+      setSelectedProfileId(created.id)
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "プロファイルを作成できませんでした")
+    } finally {
+      setCreatingDefault(false)
+    }
   }
 
   async function handleCreateSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -426,8 +503,8 @@ export function PatchesPage() {
     }))
   }
 
-  async function saveOptions() {
-    if (!profile) return
+  async function saveOptions(silent = false): Promise<boolean> {
+    if (!profile) return false
     setSaving(true)
     try {
       const bundles: OptionsBundle[] = selectedSources.map((sourceId) => {
@@ -457,10 +534,13 @@ export function PatchesPage() {
       })
       await api.profiles.saveOptions(profile.id, bundles)
       setOptions(bundles)
-      toast.success("パッチ選択とオプションを保存しました")
+      setBaselineRows(cloneRows(patchRows))
+      if (!silent) toast.success("パッチ選択とオプションを保存しました")
       await reloadCurrentProfile()
+      return true
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "保存に失敗しました")
+      return false
     } finally {
       setSaving(false)
     }
@@ -482,12 +562,21 @@ export function PatchesPage() {
     }
   }
 
-  async function startBuild() {
+  async function saveAndBuild() {
     if (!profile) return
     setBuilding(true)
     try {
+      if (dirtyCount > 0) {
+        const saved = await saveOptions(true)
+        if (!saved) return
+      }
       const result = await api.builds.start({ profile_id: profile.id })
-      toast.success(`ビルド #${result.build_id} をキューに投入しました`)
+      toast.success(`ビルド #${result.build_id} をキューに投入しました`, {
+        action: {
+          label: "ログを見る",
+          onClick: () => navigate(`/builds?build_id=${result.build_id}`),
+        },
+      })
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "ビルドを開始できませんでした")
     } finally {
@@ -510,26 +599,120 @@ export function PatchesPage() {
     }
   }
 
+  async function saveProfileSettings(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!profile || !editProfile) return
+    setSaving(true)
+    try {
+      await api.profiles.update(profile.id, {
+        name: editProfile.name.trim() || profile.name,
+        output_package_id: editProfile.output_package_id.trim() || null,
+      })
+      toast.success("プロファイル設定を更新しました")
+      setEditProfile(null)
+      await updateProfileInList(profile.id)
+      await loadProfile(profile.id)
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "プロファイル設定を更新できませんでした")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function deleteProfile() {
+    if (!profile) return
+    setDeletingProfile(true)
+    try {
+      await api.profiles.delete(profile.id)
+      toast.success("プロファイルを削除しました")
+      setDeleteProfileOpen(false)
+      const list = await api.profiles.list()
+      setProfiles(list)
+      setSelectedProfileId(list[0]?.id ?? null)
+      setProfile(null)
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "プロファイルを削除できませんでした")
+    } finally {
+      setDeletingProfile(false)
+    }
+  }
+
   const activeRows = patchRows[Number(activeSource)] ?? []
   const categories = useMemo(
     () => [...new Set(activeRows.map((row) => row.category))].sort(),
     [activeRows],
   )
-  const filteredRows = activeRows.filter((row) => {
-    const query = search.trim().toLowerCase()
-    const matchesQuery =
-      !query ||
-      row.name.toLowerCase().includes(query) ||
-      row.description.toLowerCase().includes(query) ||
-      row.category.toLowerCase().includes(query)
-    const matchesCategory = category === "all" || row.category === category
-    return matchesQuery && matchesCategory
-  })
   const enabledCount = Object.values(patchRows)
     .flat()
     .filter((row) => row.enabled).length
+
+  function findBaselineRow(sourceId: number, name: string): PatchRow | undefined {
+    return (baselineRows[sourceId] ?? []).find((row) => row.name === name)
+  }
+
+  function isRowChanged(sourceId: number, row: PatchRow): boolean {
+    const baseline = findBaselineRow(sourceId, row.name)
+    return !baseline || rowSignature(baseline) !== rowSignature(row)
+  }
+
+  const dirtyCount = Object.entries(patchRows).reduce((count, [sourceIdRaw, rows]) => {
+    const sourceId = Number(sourceIdRaw)
+    return (
+      count +
+      rows.filter((row) => isRowChanged(sourceId, row)).length +
+      (baselineRows[sourceId] ?? []).filter(
+        (baseline) => !rows.some((row) => row.name === baseline.name),
+      ).length
+    )
+  }, 0)
+  const isDirty = Boolean(profile) && dirtyCount > 0
+
+  const duplicateNames = useMemo(() => {
+    const counts = new Map<string, Set<number>>()
+    for (const [sourceIdRaw, rows] of Object.entries(patchRows)) {
+      const sourceId = Number(sourceIdRaw)
+      for (const row of rows) {
+        const set = counts.get(row.name) ?? new Set<number>()
+        set.add(sourceId)
+        counts.set(row.name, set)
+      }
+    }
+    return new Set(
+      [...counts.entries()]
+        .filter(([, sourceIds]) => sourceIds.size > 1)
+        .map(([name]) => name),
+    )
+  }, [patchRows])
+
+  function filterPatchRows(sourceId: number, rows: PatchRow[]): PatchRow[] {
+    const query = search.trim().toLowerCase()
+    return rows.filter((row) => {
+      const matchesSearch =
+        !query ||
+        row.name.toLowerCase().includes(query) ||
+        row.description.toLowerCase().includes(query) ||
+        row.category.toLowerCase().includes(query)
+      const matchesCategory = category === "all" || row.category === category
+      const matchesState =
+        stateFilter === "all" ||
+        (stateFilter === "on" && row.enabled) ||
+        (stateFilter === "options" && row.options.length > 0) ||
+        (stateFilter === "changed" && isRowChanged(sourceId, row))
+      return matchesSearch && matchesCategory && matchesState
+    })
+  }
+
+  function requestProfileChange(nextId: number | null) {
+    if (isDirty) {
+      setPendingProfileImpact(nextId)
+      return
+    }
+    setSelectedProfileId(nextId)
+  }
+
   const selectedProfile = profiles.find((item) => item.id === selectedProfileId) ?? profile
   const appForProfile = apps.find((item) => item.id === profile?.app_id)
+  const queryApp = requestedAppId ? apps.find((item) => item.id === requestedAppId) : undefined
   const packageForProfile = appForProfile?.package_name ?? profile?.package_name ?? "package"
 
   return (
@@ -540,7 +723,7 @@ export function PatchesPage() {
         description="有効なソースを複数選択し、ソース別タブでデフォルト選択を確認しながらパッチとオプションを調整します。"
         actions={
           <>
-            <Button variant="outline" onClick={openCreateDialog}>
+            <Button variant="outline" onClick={() => openCreateDialog()}>
               <PlusIcon />
               新規プロファイル
             </Button>
@@ -548,9 +731,9 @@ export function PatchesPage() {
               {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
               選択を保存
             </Button>
-            <Button onClick={() => void startBuild()} disabled={!profile || building}>
-              {building ? <Loader2Icon className="animate-spin" /> : <HammerIcon />}
-              今すぐビルド
+            <Button onClick={() => void saveAndBuild()} disabled={!profile || building || saving}>
+              {building || saving ? <Loader2Icon className="animate-spin" /> : <HammerIcon />}
+              保存してビルド
             </Button>
           </>
         }
@@ -562,6 +745,25 @@ export function PatchesPage() {
         </div>
       ) : null}
 
+      {isDirty ? (
+        <div className="sticky top-20 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 shadow-sm backdrop-blur">
+          <div className="flex items-center gap-2 text-sm text-amber-800 dark:text-amber-200">
+            <AlertTriangleIcon className="size-4" />
+            <span className="font-medium">未保存の変更が {dirtyCount} 件あります</span>
+            <span className="hidden text-xs opacity-80 sm:inline">ビルド前に保存してください</span>
+          </div>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" onClick={() => void reloadCurrentProfile()}>
+              破棄
+            </Button>
+            <Button size="sm" onClick={() => void saveOptions()} disabled={saving}>
+              {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
+              保存
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       <Card>
         <CardContent className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div className="flex flex-1 flex-col gap-3 sm:flex-row">
@@ -569,7 +771,7 @@ export function PatchesPage() {
               <Label>プロファイル</Label>
               <Select
                 value={selectedProfileId ? String(selectedProfileId) : ""}
-                onValueChange={(value) => setSelectedProfileId(value ? Number(value) : null)}
+                onValueChange={(value) => requestProfileChange(value ? Number(value) : null)}
               >
                 <SelectTrigger className="w-full">
                   <SelectValue>
@@ -604,29 +806,32 @@ export function PatchesPage() {
                 <span className="text-xs text-muted-foreground">
                   {selectedSources.length} sources / {enabledCount} patches ON
                 </span>
+                {isDirty ? (
+                  <Badge className="border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-200" variant="outline">
+                    <AlertTriangleIcon className="size-3" />
+                    未保存 {dirtyCount}
+                  </Badge>
+                ) : null}
               </div>
             ) : null}
           </div>
           {profile ? (
-            <div className="flex items-center gap-5 rounded-lg border bg-muted/20 px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2">
               <label className="flex items-center gap-2 text-xs">
                 <Switch checked={profile.auto_apply} onCheckedChange={(checked) => void toggleAutoApply(checked)} />
                 自動適用
               </label>
-              <label className="flex items-center gap-2 text-xs">
-                <Switch
-                  checked={profile.force}
-                  onCheckedChange={async (checked) => {
-                    try {
-                      await api.profiles.update(profile.id, { force: checked })
-                      setProfile({ ...profile, force: checked })
-                    } catch (err) {
-                      toast.error(err instanceof ApiError ? err.message : "force を更新できませんでした")
-                    }
-                  }}
-                />
-                force
-              </label>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setEditProfile({ name: profile.name, output_package_id: profile.output_package_id ?? "" })}
+              >
+                <Settings2Icon />
+                プロファイル設定
+              </Button>
+              <Button variant="ghost" size="icon-sm" title="プロファイルを削除" onClick={() => setDeleteProfileOpen(true)}>
+                <Trash2Icon />
+              </Button>
             </div>
           ) : null}
         </CardContent>
@@ -634,12 +839,32 @@ export function PatchesPage() {
 
       {loading ? (
         <LoadingBlock />
+      ) : requestedAppId && queryApp && !profile ? (
+        <EmptyState
+          icon={SparklesIcon}
+          title={`${queryApp.display_name || queryApp.package_name} のプロファイルがありません`}
+          description={
+            sources.some((source) => source.enabled)
+              ? "ワンクリックでデフォルトプロファイルを作成し、パッチ一覧を開けます。"
+              : "先にパッチソースを追加・有効化してください。"
+          }
+          action={
+            sources.some((source) => source.enabled) ? (
+              <Button onClick={() => void createDefaultProfileForApp(requestedAppId)} disabled={creatingDefault}>
+                {creatingDefault ? <Loader2Icon className="animate-spin" /> : <PlusIcon />}
+                デフォルトプロファイルを作成
+              </Button>
+            ) : (
+              <Button variant="outline" render={<Link to="/sources" />}>パッチソースを開く</Button>
+            )
+          }
+        />
       ) : profiles.length === 0 ? (
         <EmptyState
           icon={SlidersHorizontalIcon}
           title="プロファイルがありません"
           description="アプリを選び、使用するパッチソースを登録してプロファイルを作成してください。"
-          action={<Button onClick={openCreateDialog}><PlusIcon />プロファイルを作成</Button>}
+          action={<Button onClick={() => openCreateDialog()}><PlusIcon />プロファイルを作成</Button>}
         />
       ) : !profile ? (
         <EmptyState
@@ -690,11 +915,47 @@ export function PatchesPage() {
                   )
                 })}
                 {!sources.length ? (
-                  <p className="text-sm text-muted-foreground">有効なパッチソースがありません。先に Patch Sources 画面で追加してください。</p>
+                  <p className="text-sm text-muted-foreground">
+                    有効なパッチソースがありません。
+                    <Link className="ml-1 underline" to="/sources">Patch Sources を開く</Link>
+                  </p>
                 ) : null}
-                <div className="rounded-lg border border-amber-500/20 bg-amber-500/8 px-3 py-2 text-[11px] leading-5 text-amber-800 dark:text-amber-200">
-                  同名パッチが複数バンドルに存在する場合、一方の設定が他方に影響する可能性があります。保存前に競合を確認してください。
-                </div>
+                {duplicateNames.size ? (
+                  <div className="rounded-lg border border-amber-500/20 bg-amber-500/8 px-3 py-2 text-[11px] leading-5 text-amber-800 dark:text-amber-200">
+                    <p className="flex items-center gap-1.5 font-medium">
+                      <AlertTriangleIcon className="size-3.5" />
+                      複数ソースで重複するパッチ
+                    </p>
+                    <p className="mt-1">{duplicateNames.size} 件: {[...duplicateNames].slice(0, 6).join(" / ")}</p>
+                    <p className="mt-1 opacity-80">同名パッチの設定が互いに影響する可能性があります。各パッチ行の競合バッジを確認してください。</p>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/8 px-3 py-2 text-[11px] leading-5 text-emerald-800 dark:text-emerald-200">
+                    現在の選択ソース間に同名パッチの重複はありません。
+                  </div>
+                )}
+                {profile ? (
+                  <div className="rounded-lg border border-red-500/20 bg-red-500/8 px-3 py-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-red-800 dark:text-red-200">force（互換性チェックをスキップ）</span>
+                      <Switch
+                        checked={profile.force}
+                        onCheckedChange={async (checked) => {
+                          try {
+                            await api.profiles.update(profile.id, { force: checked })
+                            setProfile({ ...profile, force: checked })
+                            toast.success(checked ? "force を有効にしました" : "force を無効にしました")
+                          } catch (err) {
+                            toast.error(err instanceof ApiError ? err.message : "force を更新できませんでした")
+                          }
+                        }}
+                      />
+                    </div>
+                    <p className="mt-1 text-[11px] leading-5 text-red-700/80 dark:text-red-300/80">
+                      通常は無効のままにしてください。対象バージョン外でもパッチを強制適用するため、失敗や破損の原因になります。
+                    </p>
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
 
@@ -731,6 +992,24 @@ export function PatchesPage() {
                         ))}
                       </SelectContent>
                     </Select>
+                    <Select value={stateFilter} onValueChange={(value) => setStateFilter(value ?? "all")}>
+                      <SelectTrigger className="w-[150px]">
+                        <SelectValue>
+                          {(value) => ({
+                            all: "すべて",
+                            on: "ON のみ",
+                            changed: "変更済み",
+                            options: "オプションあり",
+                          }[String(value)] ?? String(value))}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">すべて</SelectItem>
+                        <SelectItem value="on">ON のみ</SelectItem>
+                        <SelectItem value="changed">変更済み</SelectItem>
+                        <SelectItem value="options">オプションあり</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
                 </div>
               </CardHeader>
@@ -759,79 +1038,99 @@ export function PatchesPage() {
                         )
                       })}
                     </TabsList>
-                    {selectedSources.map((sourceId) => (
-                      <TabsContent key={sourceId} value={String(sourceId)} className="space-y-2">
-                        {activeRows.length === 0 ? (
-                          <EmptyState
-                            icon={SlidersHorizontalIcon}
-                            title="パッチがありません"
-                            description="このソースのカタログを取得できませんでした。Patch Sources 画面でリフレッシュしてください。"
-                          />
-                        ) : filteredRows.length === 0 ? (
-                          <div className="rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
-                            検索条件に一致するパッチがありません
-                          </div>
-                        ) : (
-                          filteredRows.map((row) => {
-                            const key = `${sourceId}:${row.name}`
-                            const isExpanded = expanded === key
-                            return (
-                              <div key={row.name} className="rounded-xl border bg-card/60">
-                                <div className="flex items-start gap-3 p-3">
-                                  <Checkbox
-                                    checked={row.enabled}
-                                    onCheckedChange={(value) => updateRow(sourceId, row.name, { enabled: value })}
-                                    className="mt-1"
-                                  />
-                                  <button
-                                    type="button"
-                                    className="min-w-0 flex-1 text-left"
-                                    onClick={() => setExpanded(isExpanded ? null : key)}
-                                  >
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="font-medium">{row.name}</span>
-                                      <Badge variant="outline" className="text-[10px]">{row.category}</Badge>
-                                      {row.defaultEnabled ? (
-                                        <Badge className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" variant="outline">
-                                          default ON
-                                        </Badge>
-                                      ) : (
-                                        <Badge variant="ghost" className="text-[10px]">default OFF</Badge>
-                                      )}
-                                      {row.options.length ? (
-                                        <Badge variant="secondary" className="text-[10px]">{row.options.length} options</Badge>
+                    {selectedSources.map((sourceId) => {
+                      const sourceRows = patchRows[sourceId] ?? []
+                      const visibleRows = filterPatchRows(sourceId, sourceRows)
+                      return (
+                        <TabsContent key={sourceId} value={String(sourceId)} className="space-y-2">
+                          {sourceRows.length === 0 ? (
+                            <EmptyState
+                              icon={SlidersHorizontalIcon}
+                              title="パッチがありません"
+                              description="このソースのカタログを取得できませんでした。Patch Sources 画面でリフレッシュしてください。"
+                            />
+                          ) : visibleRows.length === 0 ? (
+                            <div className="rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
+                              検索・フィルタ条件に一致するパッチがありません
+                            </div>
+                          ) : (
+                            visibleRows.map((row) => {
+                              const key = `${sourceId}:${row.name}`
+                              const isExpanded = expanded === key
+                              const changed = isRowChanged(sourceId, row)
+                              return (
+                                <div key={row.name} className="rounded-xl border bg-card/60">
+                                  <div className="flex items-start gap-3 p-3">
+                                    <Checkbox
+                                      checked={row.enabled}
+                                      onCheckedChange={(value) => updateRow(sourceId, row.name, { enabled: value })}
+                                      className="mt-1"
+                                    />
+                                    <button
+                                      type="button"
+                                      className="min-w-0 flex-1 text-left"
+                                      onClick={() => setExpanded(isExpanded ? null : key)}
+                                    >
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-medium">{row.name}</span>
+                                        <Badge variant="outline" className="text-[10px]">{row.category}</Badge>
+                                        {row.packageName === "*" ? (
+                                          <Badge className="border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300" variant="outline">
+                                            Universal
+                                          </Badge>
+                                        ) : null}
+                                        {row.defaultEnabled ? (
+                                          <Badge className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" variant="outline">
+                                            default ON
+                                          </Badge>
+                                        ) : (
+                                          <Badge variant="ghost" className="text-[10px]">default OFF</Badge>
+                                        )}
+                                        {changed ? (
+                                          <Badge className="border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300" variant="outline">
+                                            デフォルトから変更済み
+                                          </Badge>
+                                        ) : null}
+                                        {duplicateNames.has(row.name) ? (
+                                          <Badge className="border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-300" variant="outline">
+                                            競合: 複数ソース
+                                          </Badge>
+                                        ) : null}
+                                        {row.options.length ? (
+                                          <Badge variant="secondary" className="text-[10px]">{row.options.length} options</Badge>
+                                        ) : null}
+                                      </div>
+                                      {row.description ? (
+                                        <p className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">{row.description}</p>
                                       ) : null}
-                                    </div>
-                                    {row.description ? (
-                                      <p className="mt-1 line-clamp-2 text-xs leading-5 text-muted-foreground">{row.description}</p>
+                                    </button>
+                                    {row.options.length ? (
+                                      <Button variant="ghost" size="icon-sm" onClick={() => setExpanded(isExpanded ? null : key)}>
+                                        {isExpanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
+                                      </Button>
                                     ) : null}
-                                  </button>
-                                  {row.options.length ? (
-                                    <Button variant="ghost" size="icon-sm" onClick={() => setExpanded(isExpanded ? null : key)}>
-                                      {isExpanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
-                                    </Button>
+                                  </div>
+                                  {isExpanded && row.options.length ? (
+                                    <div className="border-t bg-muted/20 p-3">
+                                      <div className="grid gap-3 md:grid-cols-2">
+                                        {row.options.map((option) => (
+                                          <OptionEditor
+                                            key={option.key}
+                                            option={option}
+                                            value={row.values[option.key]}
+                                            onChange={(value) => updateOptionValue(sourceId, row.name, option.key, value)}
+                                          />
+                                        ))}
+                                      </div>
+                                    </div>
                                   ) : null}
                                 </div>
-                                {isExpanded && row.options.length ? (
-                                  <div className="border-t bg-muted/20 p-3">
-                                    <div className="grid gap-3 md:grid-cols-2">
-                                      {row.options.map((option) => (
-                                        <OptionEditor
-                                          key={option.key}
-                                          option={option}
-                                          value={row.values[option.key]}
-                                          onChange={(value) => updateOptionValue(sourceId, row.name, option.key, value)}
-                                        />
-                                      ))}
-                                    </div>
-                                  </div>
-                                ) : null}
-                              </div>
-                            )
-                          })
-                        )}
-                      </TabsContent>
-                    ))}
+                              )
+                            })
+                          )}
+                        </TabsContent>
+                      )
+                    })}
                   </Tabs>
                 )}
               </CardContent>
@@ -945,15 +1244,20 @@ export function PatchesPage() {
               />
               <p className="text-xs text-muted-foreground">元と別 ID にすると既存アプリと共存できます（署名不一致の回避）。</p>
             </div>
-            <div className="flex flex-wrap items-center gap-6 rounded-lg border bg-muted/20 px-4 py-3">
+            <div className="rounded-lg border bg-muted/20 px-4 py-3">
               <label className="flex items-center gap-2 text-sm">
                 <Switch checked={profileForm.auto_apply} onCheckedChange={(checked) => setProfileForm({ ...profileForm, auto_apply: checked })} />
                 自動適用
               </label>
-              <label className="flex items-center gap-2 text-sm">
-                <Switch checked={profileForm.force} onCheckedChange={(checked) => setProfileForm({ ...profileForm, force: checked })} />
-                force
-              </label>
+              <div className="mt-3 rounded-lg border border-red-500/20 bg-red-500/8 px-3 py-2">
+                <label className="flex items-center justify-between gap-2 text-sm">
+                  <span className="font-medium text-red-800 dark:text-red-200">force（非推奨）</span>
+                  <Switch checked={profileForm.force} onCheckedChange={(checked) => setProfileForm({ ...profileForm, force: checked })} />
+                </label>
+                <p className="mt-1 text-[11px] leading-5 text-red-700/80 dark:text-red-300/80">
+                  互換性チェックをスキップして最新版へ強制適用します。通常は無効のままにしてください。
+                </p>
+              </div>
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>キャンセル</Button>
@@ -1005,6 +1309,98 @@ export function PatchesPage() {
             <AlertDialogAction onClick={() => void resetOptions()} disabled={saving}>
               {saving ? <Loader2Icon className="animate-spin" /> : null}
               再生成する
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Dialog open={Boolean(editProfile)} onOpenChange={(open) => { if (!open) setEditProfile(null) }}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>プロファイル設定</DialogTitle>
+            <DialogDescription>表示名と出力パッケージ ID を変更します。</DialogDescription>
+          </DialogHeader>
+          <form className="space-y-4" onSubmit={saveProfileSettings}>
+            <div className="space-y-2">
+              <Label htmlFor="edit-profile-name">プロファイル名</Label>
+              <Input
+                id="edit-profile-name"
+                value={editProfile?.name ?? ""}
+                onChange={(event) =>
+                  setEditProfile((current) => current ? { ...current, name: event.target.value } : current)
+                }
+                required
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="edit-output-package">出力パッケージ ID</Label>
+              <Input
+                id="edit-output-package"
+                className="font-mono"
+                value={editProfile?.output_package_id ?? ""}
+                onChange={(event) =>
+                  setEditProfile((current) =>
+                    current ? { ...current, output_package_id: event.target.value } : current,
+                  )
+                }
+              />
+              <p className="text-xs text-muted-foreground">元アプリと別 ID にすると共存できます。空欄で元と同じパッケージ ID になります。</p>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setEditProfile(null)}>キャンセル</Button>
+              <Button type="submit" disabled={saving}>
+                {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
+                保存
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog
+        open={pendingProfileImpact !== undefined}
+        onOpenChange={(open) => { if (!open) setPendingProfileImpact(undefined) }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-amber-500/10 text-amber-600">
+              <AlertTriangleIcon />
+            </AlertDialogMedia>
+            <AlertDialogTitle>未保存の変更があります</AlertDialogTitle>
+            <AlertDialogDescription>
+              プロファイルを切り替えると、現在の {dirtyCount} 件の未保存変更は失われます。破棄して切り替えますか？
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>戻る</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setSelectedProfileId(pendingProfileImpact ?? null)
+                setPendingProfileImpact(undefined)
+              }}
+            >
+              破棄して切り替え
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={deleteProfileOpen} onOpenChange={setDeleteProfileOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-red-500/10 text-red-600">
+              <Trash2Icon />
+            </AlertDialogMedia>
+            <AlertDialogTitle>プロファイルを削除</AlertDialogTitle>
+            <AlertDialogDescription>
+              {profile?.name ?? "このプロファイル"} と関連するビルド履歴を削除します。この操作は取り消せません。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>キャンセル</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void deleteProfile()} disabled={deletingProfile}>
+              {deletingProfile ? <Loader2Icon className="animate-spin" /> : null}
+              削除する
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -27,6 +27,7 @@ def catalog_rows(
     package: str | None = None,
     bundle_id: int | None = None,
     enabled_only: bool = True,
+    include_universal: bool = True,
 ) -> list[tuple[PatchSource, PatchBundle, PatchCatalog]]:
     statement = (
         select(PatchSource, PatchBundle, PatchCatalog)
@@ -39,7 +40,10 @@ def catalog_rows(
     elif enabled_only:
         statement = statement.where(PatchSource.enabled == True)  # noqa: E712
     if package:
-        statement = statement.where(PatchCatalog.package_name == package)
+        package_names = [package]
+        if include_universal and package != "*":
+            package_names.append("*")
+        statement = statement.where(PatchCatalog.package_name.in_(package_names))
     if bundle_id is not None:
         statement = statement.where(PatchBundle.id == bundle_id)
     return list(session.exec(statement).all())
@@ -53,6 +57,7 @@ def list_patches(
     bundle_id: int | None = Query(default=None),
     enabled_only: bool = Query(default=True),
     include_disabled: bool = Query(default=False),
+    include_universal: bool = Query(default=True),
 ) -> PatchCatalogResponse:
     rows = catalog_rows(
         session,
@@ -60,6 +65,7 @@ def list_patches(
         package=package,
         bundle_id=bundle_id,
         enabled_only=enabled_only and not include_disabled,
+        include_universal=include_universal,
     )
     groups: dict[int, PatchSourceGroup] = {}
     for source, bundle, catalog in rows:

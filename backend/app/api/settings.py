@@ -160,6 +160,11 @@ def patch_settings(
         if extra_key not in FLAT_ALIASES:
             raise http_error(422, f"unknown settings field {extra_key!r}")
 
+    if DEFAULT_CHECK_INTERVAL_MINUTES in updates:
+        # The UI writes the "default check interval"; the scheduler reads
+        # ``scheduler.interval_minutes`` first, so keep both in lockstep.
+        updates[SCHEDULER_INTERVAL_MINUTES] = updates[DEFAULT_CHECK_INTERVAL_MINUTES]
+
     for key, value in updates.items():
         set_setting(session, key, value)
 

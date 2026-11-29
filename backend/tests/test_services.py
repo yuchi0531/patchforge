@@ -117,6 +117,7 @@ def test_patches_list_parsing_and_catalog_upsert(session: Session):
                 "compatiblePackages": [
                     {
                         "packageName": "com.google.android.youtube",
+                        "name": "YouTube",
                         "apkFileType": "APK_REQUIRED",
                         "targets": [{"version": "21.47.483", "versionCodes": [1561317016]}],
                     }
@@ -135,6 +136,8 @@ def test_patches_list_parsing_and_catalog_upsert(session: Session):
     assert [patch.name for patch in patches] == ["Hide ads", "Clone app"]
     assert patches[0].default_enabled is True
     assert patches[0].apk_file_type == "APK_REQUIRED"
+    assert patches[0].description == "removes ads"
+    assert patches[0].app_display_name == "YouTube"
 
     bundle = PatchBundle(
         source_id=1,
@@ -2301,3 +2304,86 @@ def test_run_fdroid_update_passes_create_key_only_without_keystore(
     monkeypatch.setattr(publisher, "run_process", fake_run)
     run(publisher.run_fdroid_update(fdroid_dir=fdroid_dir, fdroid_bin="/bin/true"))
     assert "--create-key" in captured["cmd"]
+
+
+def test_catalog_description_and_app_display_name(session: Session):
+    payload = {
+        "version": "2.4.0",
+        "patches": [
+            {
+                "name": "Hide ads",
+                "description": "Hides in-feed ads",
+                "default": True,
+                "compatiblePackages": [
+                    {
+                        "packageName": "com.google.android.youtube",
+                        "name": "YouTube",
+                        "apkFileType": "APK_REQUIRED",
+                        "targets": [{"version": "21.47.483"}],
+                    }
+                ],
+            }
+        ],
+    }
+    patches = sources.parse_patches_list(payload)
+    patch = patches[0]
+    assert patch.description == "Hides in-feed ads"
+    assert patch.app_display_name == "YouTube"
+    metadata = sources.catalog_metadata(patch, patch.compatible_packages[0])
+    assert metadata == {
+        "description": "Hides in-feed ads",
+        "app_display_name": "YouTube",
+    }
+
+    bundle = PatchBundle(
+        source_id=1,
+        version="2.4.0",
+        mpp_path="/tmp/a.mpp",
+        sha256="0" * 64,
+        created_at=datetime.now(timezone.utc),
+    )
+    session.add(bundle)
+    session.commit()
+    sources.update_catalog(session, int(bundle.id or 0), patches, commit=True)
+    row = session.exec(select(PatchCatalog)).all()[0]
+    # ``patch_catalog.description`` / ``app_display_name`` are being added by the
+    # model workstream; persist when present and stay a no-op otherwise.
+    if sources._catalog_has_column("description"):
+        assert row.description == "Hides in-feed ads"
+    if sources._catalog_has_column("app_display_name"):
+        assert row.app_display_name == "YouTube"
+
+
+def test_scheduler_interval_settings_are_consistent(session: Session, paths: Paths):
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    # PATCH /api/settings writes the dotted keys from app/core/setting_keys.py.
+    scheduler.set_setting(session, "scheduler.interval_minutes", 120, commit=True)
+    scheduler.set_setting(session, "default_check_interval_minutes", 30, commit=True)
+    assert scheduler.scheduler_interval_minutes(session) == 120
+    assert scheduler.default_check_interval_minutes(session) == 30
+
+    status = scheduler.scheduler_status(session, now=now)
+    assert status["interval_minutes"] == 120
+    assert status["default_check_interval_minutes"] == 30
+
+    source = PatchSource(
+        name="example",
+        kind="manifest",
+        manifest_url="https://example.test/patches-bundle.json",
+        enabled=True,
+        check_interval_minutes=None,
+        last_checked_at=now - timedelta(minutes=60),
+    )
+    session.add(source)
+    session.commit()
+    # default_check_interval_minutes=30 => a 60 minute old source is due.
+    assert scheduler.due_source_ids(session, now=now) == [int(source.id or 0)]
+
+    scheduler.set_setting(session, "default_check_interval_minutes", 120, commit=True)
+    assert scheduler.due_source_ids(session, now=now) == []
+
+
+def test_scheduler_interval_legacy_key_fallback(session: Session):
+    session.add(Setting(key="scheduler_interval_minutes", value_json="90"))
+    session.commit()
+    assert scheduler.scheduler_interval_minutes(session) == 90

@@ -71,13 +71,51 @@ def reset_engine() -> None:
     _engine_url = None
 
 
+PATCH_CATALOG_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("description", "TEXT"),
+    ("app_display_name", "VARCHAR(128)"),
+)
+"""Columns added after the first release (lightweight Alembic-free migrations)."""
+
+
+def _sqlite_columns(connection, table: str) -> set[str]:  # noqa: ANN001
+    rows = connection.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+    return {str(row[1]) for row in rows}
+
+
+def _migrate_patch_catalog(engine: Engine) -> None:
+    """``ALTER TABLE patch_catalog ADD COLUMN`` for DBs created before these fields.
+
+    ``create_all`` never alters an existing table, so a server upgraded in place
+    would otherwise crash on the missing columns.  Idempotent and SQLite-only.
+    """
+    if engine.dialect.name != "sqlite":
+        return
+    with engine.begin() as connection:
+        existing = _sqlite_columns(connection, "patch_catalog")
+        if not existing:
+            return  # table will be created by metadata; nothing to migrate
+        for column, ddl_type in PATCH_CATALOG_MIGRATIONS:
+            if column in existing:
+                continue
+            try:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE patch_catalog ADD COLUMN {column} {ddl_type}"
+                )
+            except Exception:  # noqa: BLE001 - concurrent start added it first
+                # Re-check: only swallow the error when the column now exists.
+                if column not in _sqlite_columns(connection, "patch_catalog"):
+                    raise
+
+
 def init_db(engine: Engine | None = None) -> Engine:
-    """Create all tables (``SQLModel.metadata``) and return the engine."""
+    """Create all tables (``SQLModel.metadata``), migrate, and return the engine."""
     resolved = engine or get_engine()
     # Importing the models module registers every table on SQLModel.metadata.
     from app import models  # noqa: F401
 
     SQLModel.metadata.create_all(resolved)
+    _migrate_patch_catalog(resolved)
     return resolved
 
 
