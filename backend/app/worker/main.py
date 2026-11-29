@@ -400,6 +400,7 @@ class BuildExecutor:
         self.current_build_id: int | None = None
         self._settings_obj: Any | None = None
         self._settings_loaded = False
+        self._keystore_config: patcher.KeystoreConfig | None = None
 
     # -- helpers ---------------------------------------------------------
     @property
@@ -420,6 +421,14 @@ class BuildExecutor:
             except Exception:  # pragma: no cover - standalone worker mode
                 self._settings_obj = None
         return self._settings_obj
+
+    def app_keystore(self) -> patcher.KeystoreConfig:
+        """One KeystoreConfig per build, shared by patch and resign."""
+        if self._keystore_config is None:
+            self._keystore_config = patcher.ensure_app_keystore(
+                app_keystore_target(self.paths, self.app_settings)
+            )
+        return self._keystore_config
 
     async def client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -540,6 +549,7 @@ class BuildExecutor:
                 )
                 return False
         finally:
+            self._keystore_config = None
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
@@ -640,7 +650,18 @@ class BuildExecutor:
 
         await self._dedupe(session, build, profile, input_path)
 
-        outcome = await self._patch(session, build, app, profile, context["mpp_paths"], options_path, input_path, build_dir, log_path)
+        outcome = await self._patch(
+            session,
+            build,
+            app,
+            profile,
+            context["mpp_paths"],
+            options_path,
+            input_path,
+            build_dir,
+            log_path,
+        )
+        outcome = await self._resign(session, build, outcome, build_dir, log_path)
         signer, output_identity = await self._verify(session, build, outcome, build_dir, log_path)
         publish_result = await self._publish(
             session, build, app, profile, output=outcome.output_path, signer=signer, identity=output_identity, build_dir=build_dir
@@ -1061,13 +1082,10 @@ class BuildExecutor:
         log_path: Path,
     ) -> patcher.PatchOutcome:
         set_build_status(session, build, "patching", step="patch", message="patching")
-        app_settings = self.app_settings
         try:
             # Generate the fixed signing key on first use so a fresh install can
-            # patch immediately (SPEC §2.1/§6).
-            keystore = patcher.ensure_app_keystore(
-                app_keystore_target(self.paths, app_settings)
-            )
+            # patch immediately (SPEC §2.1/§6).  Cached for the resign step.
+            keystore = self.app_keystore()
         except patcher.PatchError as exc:
             raise BuildFailure("patch", str(exc)) from exc
         try:
@@ -1136,6 +1154,50 @@ class BuildExecutor:
             message=(
                 f"applied={len(outcome.result.applied)} failed={len(outcome.result.failed)} "
                 f"packageVersion={outcome.result.package_version}"
+            ),
+        )
+        return outcome
+
+    async def _resign(
+        self,
+        session: Session,
+        build: Build,
+        outcome: patcher.PatchOutcome,
+        build_dir: Path,
+        log_path: Path,
+    ) -> patcher.PatchOutcome:
+        """Enable v1+v2+v3 signatures on the patch output (CT122 / minSdk<24).
+
+        The Morphe CLI emits v2-only APKs; ``apksigner verify`` then fails with
+        ``Missing META-INF/MANIFEST.MF`` on old minSdk devices.  Signing again
+        with the same fixed keystore restores v1/v2/v3 before verification.
+        """
+        set_build_status(
+            session,
+            build,
+            "patching",
+            step="resign",
+            message="re-signing APK (v1+v2+v3)",
+        )
+        try:
+            keystore = self.app_keystore()
+            result = await patcher.resign_apk(
+                apk_path=outcome.output_path,
+                keystore=keystore,
+                result_path=build_dir / "result.json",
+                timeout=min(600.0, max(60.0, self.settings.patch_timeout)),
+                env=self._morphe_env(),
+                log_path=log_path,
+            )
+        except patcher.PatchError as exc:
+            raise BuildFailure("resign", str(exc)) from exc
+        append_build_log(
+            session,
+            build,
+            step="resign",
+            message=(
+                f"v1+v2+v3 signed {outcome.output_path} "
+                f"(exit={result.returncode}, {result.duration_seconds:.1f}s)"
             ),
         )
         return outcome

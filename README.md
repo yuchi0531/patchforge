@@ -30,7 +30,7 @@ LANクライアント
                                               │
                                     Worker（concurrency=1）
                                     resolve → acquire(justapk --no-convert)
-                                    → verify → patch(Morphe CLI) → fdroid update
+                                    → verify → patch(Morphe CLI) → resign(apksigner v1+v2+v3) → verify → fdroid update
 ```
 
 - 進捗は `GET /api/builds/{id}` のポーリング、ログは
@@ -234,6 +234,9 @@ https://patchforge.lan/repo?fingerprint=<64HEX>
 
 `fingerprint` は `GET /api/repo/status` か `fdroid update` の出力から取得。
 
+> patch 後・verify 前に固定keystoreで `apksigner sign`（v1+v2+v3）を実行する（`RESIGNING`）。
+> Morphe CLI 2.4.0 は v2 のみ署名するため、`minSdkVersion < 24` の APK で `Missing META-INF/MANIFEST.MF` を避けるための再署名。
+>
 > パッチ済み APK は元と署名が異なるため、同一 `applicationId` のままでは
 > Android/F-Droid が更新を拒否する。プロファイルの `output_package_id`
 > （既定は元と別 ID）で共存させるか、アンインストールを利用者に説明する。

@@ -263,7 +263,7 @@ java -jar APKEditor.jar m -i splits/ -o merged.apk
 | `app` | id, package_name, display_name, **enabled**, required_input_type, acquisition_source(`justapk`/`manual`), supported_versions_json, pinned_cert_sha256, version_policy(`latest_supported`/`force_latest`), **auto_patch** | `supported_versions_json` は `list-versions -x` の結果をキャッシュ。**既定は latest_supported**（justapk の最新版がサポート対象ならそのまま使う）。取得は justapk `--no-convert`。**`enabled=true` のアプリだけが定期監視対象**。登録時に既定 `Profile`（`Default`）を1件自動作成し、API の `default_profile_id` で返す（UI はそのままパッチ選択・ビルドへ遷移できる） |
 | `original_apk` | id, app_id, version_code, version_name, path, ext, source, source_url, sha256, cert_sha256, verified_at | **実際の** versionCode/versionName を base APK から読み取って保存。justapk の `version` やファイル名は記録しない。同一(key)は再利用 |
 | `profile` | id, app_id, name, **enabled_sources_json**, **options_path**, acknowledged_multi_source, force, output_package_id, **auto_apply** | `enabled_sources_json` に有効な複数ソースID（エキスパートモードの複数選択）。`options_path` が `options-create` 形式のJSON（バンドルごとの配列）で、**デフォルト選択 + ユーザーの上書きの唯一の真実**。`acknowledged_multi_source` は競合警告を承認したフラグ。**`output_package_id` は元と別IDを既定**。`auto_apply=true` だけ自動適用 |
-| `build` | id, profile_id, **trigger**(`manual`/`scheduled`), status, upstream_version_code, bundle_versions_json, input_sha256, output_sha256, pid, exit_code, started_at, finished_at, error | 状態: `queued/running/fetching/patching/publishing/published/failed/canceled`。`pid` はキャンセル用。**`trigger=scheduled` で自動適用分を識別** |
+| `build` | id, profile_id, **trigger**(`manual`/`scheduled`), status, upstream_version_code, bundle_versions_json, input_sha256, output_sha256, pid, exit_code, started_at, finished_at, error | 状態: `queued/running/fetching/patching/resigning/publishing/published/failed/canceled`。`pid` はキャンセル用。**`trigger=scheduled` で自動適用分を識別** |
 | `build_log` | id, build_id, step, level, message, created_at | DBに要約、全文は `data/builds/<id>/log.txt` |
 | `artifact` | id, build_id, apk_path, version_name, version_code, signer_sha256, size, published | 公開済み成果物 |
 | `setting` | key, value_json | repo名/base URL/fingerprint/スケジュール etc.（認証情報は保持しない） |
@@ -285,9 +285,10 @@ java -jar APKEditor.jar m -i splits/ -o merged.apk
 5. **Dedupe**: `(app, 実際の upstream versionCode, bundle versions, profile_hash)` が published ならスキップ。**差分が無い場合は何もしない（再公開しない）**。差分は (a) バンドルversion変更、(b) 対象version変更、(c) プロファイル内容変更 のいずれか
 6. **Acquire**: `acquisition_source=justapk` なら `justapk download <pkg> --no-convert` で**最新版**を取得し、出力JSONの `sha256` を記録。**APKM を要求するアプリ（X / Reddit / Instagram 等）も同じ自動経路**で、分割バンドル（`.xapk` / `.apkm` / `.apks`）はそのまま Morphe CLI に渡す（事前マージしない）。取得物が単一 `.apk` で `required_input_type=apkm` を満たさない場合は、**別ソースへ `-s` を切り替えて自動リトライ**する。**base APK（または XAPK の `manifest.json`）から実際の versionCode/versionName を読み取り**、package・証明書SHA-256とともに検証（§2.2）。取得versionが `supported_versions_json` に無い場合は `force_latest` のときだけ `--force`、既定は対象外としてビルドを止める（手動アップロードは任意の救済）。justapk の `-v` は使わない（§2.6）
 7. **Patch**: 有効ソース・選択パッチのみでCLI引数を生成して実行（§6）。タイムアウト・.process groupキャンセル・ログストリーミング
-8. **Verify**: `result.json` の失敗パッチ数、出力APKの存在、`apksigner verify --print-certs` を確認
-9. **Publish**: `data/fdroid/repo/<output_package_id>_<versionCode>.apk` へ配置し `metadata/<id>.yml`（`AllowedAPKSigningKeys` に出力署名のSHA-256、`UpdateCheckMode: Static`）を生成 → `fdroid update`（初回のみ `fdroid update -c`）。**配置順は APK→index**。`fdroid publish` はしない
-10. **Record**: `published` にして成果物・ハッシュ・署名指紋を保存
+8. **Resign (`RESIGNING`)**: patch 後・verify 前に、固定keystoreで `apksigner sign --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true` を実行し v1+v2+v3 で再署名する。Morphe CLI 2.4.0 は v2 のみで署名するため、`minSdkVersion < 24` の APK は v1 署名が無く `apksigner verify` が `Missing META-INF/MANIFEST.MF` で失敗する
+9. **Verify**: `result.json` の失敗パッチ数、出力APKの存在、`apksigner verify --print-certs` を確認（再署名済みの v1+v2+v3 を検証）
+10. **Publish**: `data/fdroid/repo/<output_package_id>_<versionCode>.apk` へ配置し `metadata/<id>.yml`（`AllowedAPKSigningKeys` に出力署名のSHA-256、`UpdateCheckMode: Static`）を生成 → `fdroid update`（初回のみ `fdroid update -c`）。**配置順は APK→index**。`fdroid publish` はしない
+11. **Record**: `published` にして成果物・ハッシュ・署名指紋を保存
 
 失敗時は失敗stepを `build` と `build_log` に残し、後続を実行しない。
 

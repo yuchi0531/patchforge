@@ -30,7 +30,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .paths import Paths, core_settings, paths_from_settings, resolve_cli_jar, resolve_java
+from .paths import (
+    Paths,
+    core_settings,
+    paths_from_settings,
+    resolve_apksigner,
+    resolve_cli_jar,
+    resolve_java,
+)
 from .proc import ProcessResult, run_process
 
 logger = logging.getLogger("patchforge.patcher")
@@ -1044,3 +1051,194 @@ def kill_group(pid: int, sig: int = signal.SIGTERM) -> bool:
     from .proc import kill_group as _kill_group
 
     return _kill_group(pid, sig)
+
+
+
+# ---------------------------------------------------------------------------
+# Post-patch re-signing (v1 + v2 + v3)
+# ---------------------------------------------------------------------------
+RESIGN_STOREPASS_ENV = "PATCHBAY_KEYSTORE_STOREPASS"
+RESIGN_KEYPASS_ENV = "PATCHBAY_KEYSTORE_KEYPASS"
+RESIGN_STEP_NAME = "RESIGNING"
+
+
+class ResignError(PatchError):
+    """Re-signing failed and the original APK was preserved."""
+
+
+@dataclass
+class ResignResult:
+    apk_path: Path
+    returncode: int
+    duration_seconds: float = 0.0
+    command: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "apk_path": str(self.apk_path),
+            "returncode": self.returncode,
+            "duration_seconds": round(self.duration_seconds, 3),
+            # ``ProcessRunner`` already redacts secret values from ``cmd``.
+            "command": list(self.command),
+        }
+
+
+def build_resign_args(
+    *,
+    apksigner: str | Path,
+    keystore: KeystoreConfig,
+    apk_path: str | Path,
+    out_path: str | Path,
+    storepass_env: str = RESIGN_STOREPASS_ENV,
+    keypass_env: str = RESIGN_KEYPASS_ENV,
+) -> list[str]:
+    """``apksigner sign`` with v1+v2+v3; passwords only as ``env:`` references."""
+    return [
+        str(apksigner),
+        "sign",
+        "--ks",
+        str(keystore.path),
+        "--ks-key-alias",
+        keystore.alias,
+        "--ks-pass",
+        f"env:{storepass_env}",
+        "--key-pass",
+        f"env:{keypass_env}",
+        "--v1-signing-enabled",
+        "true",
+        "--v2-signing-enabled",
+        "true",
+        "--v3-signing-enabled",
+        "true",
+        "--out",
+        str(out_path),
+        str(apk_path),
+    ]
+
+
+def update_result_step_results(
+    result_path: str | Path | None,
+    *,
+    step: str,
+    success: bool,
+    message: str | None = None,
+) -> bool:
+    """Append a re-signing entry to ``result.json`` ``stepResults``.
+
+    Handles both list and dict shapes; malformed/missing JSON is ignored so a
+    re-signing success is never reported as a pipeline failure because of it.
+    """
+    if not result_path:
+        return False
+    target = Path(result_path)
+    if not target.is_file():
+        return False
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    entry = {
+        "name": step,
+        "step": step,
+        "success": bool(success),
+    }
+    if message:
+        entry["message"] = message
+    existing = payload.get("stepResults")
+    if isinstance(existing, list):
+        existing.append(entry)
+    elif isinstance(existing, dict):
+        existing[step] = entry
+    else:
+        payload["stepResults"] = [entry]
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return False
+    return True
+
+
+async def resign_apk(
+    *,
+    apk_path: str | Path,
+    keystore: KeystoreConfig,
+    result_path: str | Path | None = None,
+    apksigner: str | Path | None = None,
+    timeout: float = 300.0,
+    env: Mapping[str, str] | None = None,
+    log_path: str | Path | None = None,
+) -> ResignResult:
+    """Re-sign the patched APK with v1+v2+v3 signatures, atomically.
+
+    The password values are passed through the subprocess environment only;
+    ``argv`` contains just the ``env:<NAME>`` references.
+    """
+    target = Path(apk_path)
+    if not target.is_file() or target.stat().st_size == 0:
+        raise ResignError(f"patched APK is missing or empty: {target}")
+    binary = str(apksigner) if apksigner else resolve_apksigner()
+    if not binary:
+        raise ResignError(
+            "apksigner was not found (Android build-tools v30+ is required); "
+            "cannot enable v1/v2/v3 signatures. Set PATCHBAY_APKSIGNER or ANDROID_HOME."
+        )
+    in_place_tmp = target.with_name(target.name + ".resigned")
+    in_place_tmp.unlink(missing_ok=True)
+    args = build_resign_args(
+        apksigner=binary,
+        keystore=keystore,
+        apk_path=target,
+        out_path=in_place_tmp,
+    )
+    run_env = dict(env or {})
+    run_env[RESIGN_STOREPASS_ENV] = keystore.storepass
+    run_env[RESIGN_KEYPASS_ENV] = keystore.keypass
+
+    try:
+        process = await run_process(
+            args, timeout=timeout, env=run_env, log_path=log_path
+        )
+    except Exception as exc:  # noqa: BLE001 - keep the original APK intact
+        in_place_tmp.unlink(missing_ok=True)
+        update_result_step_results(
+            result_path, step=RESIGN_STEP_NAME, success=False, message=str(exc)
+        )
+        raise ResignError(f"apksigner could not be executed: {exc}") from exc
+
+    if not process.ok:
+        in_place_tmp.unlink(missing_ok=True)
+        update_result_step_results(
+            result_path,
+            step=RESIGN_STEP_NAME,
+            success=False,
+            message=f"exit={process.returncode}",
+        )
+        raise ResignError(
+            "apksigner sign failed "
+            f"(exit={process.returncode}, timeout={process.timed_out}): {process.tail(1500)}"
+        )
+    if not in_place_tmp.is_file() or in_place_tmp.stat().st_size == 0:
+        in_place_tmp.unlink(missing_ok=True)
+        update_result_step_results(
+            result_path, step=RESIGN_STEP_NAME, success=False, message="no output"
+        )
+        raise ResignError(f"apksigner did not write the re-signed APK: {in_place_tmp}")
+
+    os.replace(in_place_tmp, target)
+    update_result_step_results(
+        result_path,
+        step=RESIGN_STEP_NAME,
+        success=True,
+        message="v1+v2+v3 re-signing completed",
+    )
+    return ResignResult(
+        apk_path=target,
+        returncode=process.returncode,
+        duration_seconds=process.duration_seconds,
+        command=process.cmd,
+    )

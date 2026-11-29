@@ -992,6 +992,11 @@ def test_pipeline_publishes_and_records_artifact(
             )
 
     monkeypatch.setattr(patcher, "PatchRunner", FakeRunner)
+
+    async def fake_resign(**kwargs):
+        return patcher.ResignResult(apk_path=Path(kwargs["apk_path"]), returncode=0)
+
+    monkeypatch.setattr(patcher, "resign_apk", fake_resign)
     monkeypatch.setenv("PATCHBAY_KEYSTORE_PATH", str(paths.keys / "app.keystore"))
     monkeypatch.setenv("PATCHBAY_KEYSTORE_STOREPASS", "store")
     monkeypatch.setenv("PATCHBAY_KEYSTORE_KEYPASS", "key")
@@ -1071,6 +1076,7 @@ def test_pipeline_publishes_and_records_artifact(
         "resolve-versions",
         "acquire",
         "patch",
+        "resign",
         "verify",
         "publish",
         "record",
@@ -2865,3 +2871,225 @@ def test_keystore_config_reads_pass_file_when_password_unset(tmp_path: Path, mon
     config = patcher.KeystoreConfig.from_settings(settings)
     assert config.storepass == "file-secret"
     assert config.keypass == "file-secret"
+
+
+def test_build_resign_args_uses_env_passwords_only(tmp_path: Path):
+    keystore = patcher.KeystoreConfig(
+        path=tmp_path / "app.keystore",
+        storepass="store-secret-value",
+        alias="server",
+        keypass="store-secret-value",
+    )
+    args = patcher.build_resign_args(
+        apksigner="/opt/android/apksigner",
+        keystore=keystore,
+        apk_path=tmp_path / "out.apk",
+        out_path=tmp_path / "out.apk.resigned",
+    )
+    joined = " ".join(args)
+    assert args[0] == "/opt/android/apksigner"
+    assert args[1] == "sign"
+    assert args[args.index("--ks") + 1] == str(keystore.path)
+    assert args[args.index("--ks-key-alias") + 1] == "server"
+    assert args[args.index("--ks-pass") + 1] == "env:PATCHBAY_KEYSTORE_STOREPASS"
+    assert args[args.index("--key-pass") + 1] == "env:PATCHBAY_KEYSTORE_KEYPASS"
+    for flag in ("--v1-signing-enabled", "--v2-signing-enabled", "--v3-signing-enabled"):
+        assert args[args.index(flag) + 1] == "true"
+    assert args[args.index("--out") + 1] == str(tmp_path / "out.apk.resigned")
+    assert args[-1] == str(tmp_path / "out.apk")
+    # The actual password must never be on argv.
+    assert "store-secret-value" not in joined
+
+
+def test_resign_apk_success_is_atomic_and_records_step(tmp_path: Path, monkeypatch):
+    apk = tmp_path / "out.apk"
+    apk.write_bytes(b"patched-apk")
+    result_path = tmp_path / "result.json"
+    result_path.write_text(
+        json.dumps({"success": True, "stepResults": [{"name": "PATCHING", "success": True}]}),
+        encoding="utf-8",
+    )
+    keystore = patcher.KeystoreConfig(
+        path=tmp_path / "app.keystore",
+        storepass="store-secret-value",
+        alias="server",
+        keypass="store-secret-value",
+    )
+    (tmp_path / "app.keystore").write_bytes(b"keystore")
+    captured: dict[str, object] = {}
+
+    async def fake_run(cmd, *, timeout=None, env=None, log_path=None, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(env or {})
+        out = Path(cmd[cmd.index("--out") + 1])
+        assert out.parent == apk.parent  # same-directory temporary file
+        out.write_bytes(b"resigned-apk")
+        return fake_result(list(cmd), rc=0)
+
+    monkeypatch.setattr(patcher, "run_process", fake_run)
+    result = run(
+        patcher.resign_apk(
+            apk_path=apk,
+            keystore=keystore,
+            result_path=result_path,
+            apksigner="/bin/true",
+            env={"KEEP": "1"},
+        )
+    )
+    assert result.returncode == 0
+    assert apk.read_bytes() == b"resigned-apk"
+    assert not (tmp_path / "out.apk.resigned").exists()
+    assert "store-secret-value" not in " ".join(captured["cmd"])
+    assert captured["env"][patcher.RESIGN_STOREPASS_ENV] == "store-secret-value"
+    assert captured["env"][patcher.RESIGN_KEYPASS_ENV] == "store-secret-value"
+    assert captured["env"]["KEEP"] == "1"
+
+    steps = json.loads(result_path.read_text(encoding="utf-8"))["stepResults"]
+    assert steps[-1]["name"] == "RESIGNING"
+    assert steps[-1]["success"] is True
+
+
+def test_resign_apk_failure_preserves_original_apk(tmp_path: Path, monkeypatch):
+    apk = tmp_path / "out.apk"
+    apk.write_bytes(b"original-patated-apk")
+    result_path = tmp_path / "result.json"
+    result_path.write_text(json.dumps({"success": True}), encoding="utf-8")
+    keystore = patcher.KeystoreConfig(
+        path=tmp_path / "app.keystore",
+        storepass="store-secret-value",
+        alias="server",
+        keypass="store-secret-value",
+    )
+
+    async def failing_run(cmd, *, timeout=None, env=None, log_path=None, **kwargs):
+        Path(cmd[cmd.index("--out") + 1]).write_bytes(b"partial")
+        return fake_result(list(cmd), rc=1, stderr="ERROR: Invalid signature")
+
+    monkeypatch.setattr(patcher, "run_process", failing_run)
+    with pytest.raises(patcher.ResignError):
+        run(
+            patcher.resign_apk(
+                apk_path=apk, keystore=keystore, result_path=result_path, apksigner="/bin/true"
+            )
+        )
+    assert apk.read_bytes() == b"original-patated-apk"
+    assert not (tmp_path / "out.apk.resigned").exists()
+
+
+def test_resign_apk_requires_apksigner(tmp_path: Path, monkeypatch):
+    apk = tmp_path / "out.apk"
+    apk.write_bytes(b"patched")
+    monkeypatch.setattr(patcher, "resolve_apksigner", lambda explicit=None: None)
+    keystore = patcher.KeystoreConfig(
+        path=tmp_path / "app.keystore",
+        storepass="s",
+        alias="server",
+        keypass="s",
+    )
+    with pytest.raises(patcher.ResignError) as excinfo:
+        run(patcher.resign_apk(apk_path=apk, keystore=keystore))
+    assert "apksigner was not found" in str(excinfo.value)
+
+
+def test_pipeline_runs_patch_resign_verify_in_order(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    build = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="running",
+        bundle_versions_json="{}",
+    )
+    session.add(build)
+    session.commit()
+    input_file = tmp_path / "in.xapk"
+    input_file.write_bytes(b"input")
+    build_dir = paths.build_dir(int(build.id or 0))
+    build_dir.mkdir(parents=True, exist_ok=True)
+    order: list[str] = []
+
+    outcome = patcher.PatchOutcome(
+        process=fake_result([], rc=0),
+        result=patcher.PatchResult(success=True, applied=["Hide ads"]),
+        output_path=build_dir / "out.apk",
+        output_exists=True,
+    )
+    (build_dir / "out.apk").write_bytes(b"patched")
+    signer = acquisition.SignerInfo(verified=True, cert_sha256="ab" * 32)
+    identity = acquisition.ApkIdentity(
+        package_name=app.package_name, version_code=1, version_name="1.0.0", container="apk"
+    )
+
+    async def fake_resolve_bundles(*args, **kwargs):
+        return {"bundles": [], "mpp_paths": []}
+
+    async def fake_merge(*args, **kwargs):
+        return Path(args[5]) if len(args) > 5 else build_dir / "options.json"
+
+    async def fake_versions(*args, **kwargs):
+        return [sources.SupportedVersion("1.0.0", 1, False)]
+
+    async def fake_acquire(*args, **kwargs):
+        return SimpleNamespace(path=input_file)
+
+    async def fake_dedupe(*args, **kwargs):
+        return None
+
+    async def fake_patch(*args, **kwargs):
+        order.append("patch")
+        return outcome
+
+    async def fake_resign(*args, **kwargs):
+        order.append("resign")
+        return outcome
+
+    async def fake_verify(*args, **kwargs):
+        order.append("verify")
+        return signer, identity
+
+    async def fake_publish(*args, **kwargs):
+        order.append("publish")
+        return publisher.PublishResult(
+            apk_path=build_dir / "repo.apk",
+            version_code=1,
+            metadata_path=build_dir / "meta.yml",
+            index_generated=True,
+            fingerprint="ab" * 32,
+        )
+
+    def fake_record(*args, **kwargs):
+        order.append("record")
+
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+    monkeypatch.setattr(executor, "_resolve_bundles", fake_resolve_bundles)
+    monkeypatch.setattr(executor, "_merge_options", fake_merge)
+    monkeypatch.setattr(executor, "_resolve_versions", fake_versions)
+    monkeypatch.setattr(executor, "_acquire", fake_acquire)
+    monkeypatch.setattr(executor, "_dedupe", fake_dedupe)
+    monkeypatch.setattr(executor, "_patch", fake_patch)
+    monkeypatch.setattr(executor, "_resign", fake_resign)
+    monkeypatch.setattr(executor, "_verify", fake_verify)
+    monkeypatch.setattr(executor, "_publish", fake_publish)
+    monkeypatch.setattr(executor, "_record", fake_record)
+
+    run(executor._pipeline(session, build, app, profile, build_dir, build_dir / "log.txt"))
+    assert order == ["patch", "resign", "verify", "publish", "record"]
+
+    # A resign failure must stop before verify/publish.
+    order.clear()
+
+    async def failing_resign(*args, **kwargs):
+        order.append("resign")
+        raise worker_main.BuildFailure("resign", "boom")
+
+    monkeypatch.setattr(executor, "_resign", failing_resign)
+    with pytest.raises(worker_main.BuildFailure):
+        run(executor._pipeline(session, build, app, profile, build_dir, build_dir / "log.txt"))
+    assert order == ["patch", "resign"]
