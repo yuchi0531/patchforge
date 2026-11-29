@@ -202,6 +202,9 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | GET | `/api/health` | 死活・DB 疎通（認証なし） |
 | GET/HEAD | `/repo/{path}` | SPA fallback 禁止・Range/ETag/304 |
 
+> `channel=dev` のパッチソースはリポジトリの **`dev` ブランチ**を参照します
+> （例: `crimera/piko` の `dev` ブランチの `patches-bundle.json`）。`channel=stable`（既定）は **`main`** ブランチを参照します。
+
 サービス層（並行実装）が未接続のとき、API は
 `app.core.bridge` 経由の遅延 import で **フォールバック応答**
 （`service_available:false` / ローカル既定値）を返す。これにより

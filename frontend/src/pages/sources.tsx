@@ -293,7 +293,9 @@ export function SourcesPage() {
         <Card className="lg:col-span-2">
           <CardHeader>
             <CardTitle>登録済みソース</CardTitle>
-            <CardDescription>TOFU で固定した公開鍵と最終取得状態</CardDescription>
+            <CardDescription>
+              TOFU で固定した公開鍵と最終取得状態。stable は main、dev は dev ブランチ（例: Piko dev）を参照します。
+            </CardDescription>
           </CardHeader>
           <CardContent className="px-0 pb-0">
             {loading ? (
@@ -535,6 +537,10 @@ export function SourcesPage() {
                     <SelectItem value="dev">dev（開発版）</SelectItem>
                   </SelectContent>
                 </Select>
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  <code>stable</code> は <code>main</code> ブランチ、<code>dev</code> は{" "}
+                  <code>dev</code> ブランチ（例: Piko dev）を参照します。
+                </p>
               </div>
               <div className="space-y-2">
                 <Label htmlFor="source-interval">間隔 (分)</Label>

@@ -131,11 +131,13 @@ def manifest_url_for(
     if not raw:
         raise SourceError("empty repo url")
 
+    channel_name = (channel or "stable").strip().lower()
+    channel_branch = "dev" if channel_name == "dev" else DEFAULT_BRANCH
     default_branch = (
         branch
         or os.environ.get("PATCHBAY_BUNDLE_BRANCH")
         or os.environ.get("PATCHFORGE_BUNDLE_BRANCH")
-        or DEFAULT_BRANCH
+        or channel_branch
     )
     normalized = normalize_repo_url(raw)
 
@@ -211,13 +213,42 @@ def catalog_url_candidates(
     return candidates
 
 
+def _repo_url_has_branch(repo_url: str) -> bool:
+    """True when ``owner/repo@branch`` is embedded in the repo URL."""
+    tail = normalize_repo_url(repo_url).rsplit("/", 1)[-1]
+    return "@" in tail
+
+
 def source_manifest_url(source: PatchSource, *, branch: str | None = None) -> str:
+    """Resolve the source's ``patches-bundle.json``.
+
+    A DB row may still hold a ``manifest_url`` auto-derived for the *wrong*
+    channel by an older build (e.g. ``channel=dev`` with ``.../main/...``).
+    When the stored URL is exactly one of the channel-derived URLs, the
+    derived URL for the row's current channel wins; a genuinely custom URL is
+    preserved.
+    """
     explicit = getattr(source, "manifest_url", None)
+    repo_url = getattr(source, "repo_url", None)
+    channel = getattr(source, "channel", "stable") or "stable"
+
+    if repo_url and branch is None and not _repo_url_has_branch(repo_url):
+        derived = manifest_url_for(repo_url, channel=channel)
+        if explicit:
+            explicit_normalized = normalize_download_url(explicit)
+            auto_urls = {
+                normalize_download_url(manifest_url_for(repo_url, channel="stable")),
+                normalize_download_url(manifest_url_for(repo_url, channel="dev")),
+            }
+            if explicit_normalized in auto_urls:
+                return derived
+            return explicit_normalized
+        return derived
+
     if explicit:
         return normalize_download_url(explicit)
-    repo_url = getattr(source, "repo_url", None)
     if repo_url:
-        return manifest_url_for(repo_url, channel=getattr(source, "channel", "stable") or "stable")
+        return manifest_url_for(repo_url, channel=channel, branch=branch)
     raise SourceError(f"patch source {getattr(source, 'id', '?')} has no manifest/repo URL")
 
 

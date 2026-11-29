@@ -3119,3 +3119,60 @@ def test_render_metadata_archive_policy_is_int_or_omitted():
         publisher.render_metadata(summary="Example", archive_policy="abc")
     with pytest.raises(ValueError):
         publisher.render_metadata(summary="Example", archive_policy=True)
+
+
+def test_manifest_url_for_channel_dev_and_branch_precedence():
+    assert sources.manifest_url_for("https://github.com/crimera/piko", channel="dev") == (
+        "https://raw.githubusercontent.com/crimera/piko/dev/patches-bundle.json"
+    )
+    assert sources.manifest_url_for("https://github.com/crimera/piko", channel="stable") == (
+        "https://raw.githubusercontent.com/crimera/piko/main/patches-bundle.json"
+    )
+    assert sources.manifest_url_for("gitlab.com/crimera/piko", channel="dev") == (
+        "https://gitlab.com/crimera/piko/-/raw/dev/patches-bundle.json"
+    )
+    assert sources.manifest_url_for("codeberg.org/crimera/piko", channel="dev") == (
+        "https://codeberg.org/crimera/piko/raw/branch/dev/patches-bundle.json"
+    )
+    # ``@branch`` in the URL and the explicit ``branch`` argument win.
+    assert sources.manifest_url_for("https://github.com/crimera/piko@custom", channel="dev") == (
+        "https://raw.githubusercontent.com/crimera/piko/custom/patches-bundle.json"
+    )
+    assert sources.manifest_url_for(
+        "https://github.com/crimera/piko", channel="dev", branch="release"
+    ) == "https://raw.githubusercontent.com/crimera/piko/release/patches-bundle.json"
+
+
+def test_source_manifest_url_respects_channel_and_stale_rows():
+    def source(**kwargs):
+        base = dict(
+            id=1,
+            repo_url="https://github.com/crimera/piko",
+            channel="dev",
+            manifest_url=None,
+        )
+        base.update(kwargs)
+        return SimpleNamespace(**base)
+
+    # (a) no manifest_url + dev channel -> dev branch.
+    assert sources.source_manifest_url(source()) == (
+        "https://raw.githubusercontent.com/crimera/piko/dev/patches-bundle.json"
+    )
+    # (b) stale auto-derived main URL stored by the old bug -> dev wins.
+    assert sources.source_manifest_url(
+        source(manifest_url="https://raw.githubusercontent.com/crimera/piko/main/patches-bundle.json")
+    ) == "https://raw.githubusercontent.com/crimera/piko/dev/patches-bundle.json"
+    # ...and the reverse (dev stored, stable channel).
+    assert sources.source_manifest_url(
+        source(
+            channel="stable",
+            manifest_url="https://raw.githubusercontent.com/crimera/piko/dev/patches-bundle.json",
+        )
+    ) == "https://raw.githubusercontent.com/crimera/piko/main/patches-bundle.json"
+    # (c) a genuinely custom manifest URL is preserved.
+    custom = "https://patches.example.test/crimera/piko.json"
+    assert sources.source_manifest_url(source(manifest_url=custom)) == custom
+    # explicit @branch in the repo URL also wins over the channel.
+    assert sources.source_manifest_url(
+        source(repo_url="https://github.com/crimera/piko@custom")
+    ) == "https://raw.githubusercontent.com/crimera/piko/custom/patches-bundle.json"
