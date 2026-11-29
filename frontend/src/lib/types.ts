@@ -210,7 +210,7 @@ export interface SchedulerStatus {
   next_run_at: string | null
   last_run_at: string | null
   monitored_apps: number | null
-  last_result: string | null
+  last_result?: unknown
   last_error?: string | null
   running?: boolean
 }
@@ -252,6 +252,84 @@ export interface SettingsData {
   [key: string]: unknown
 }
 
-export interface OriginalUploadResult {
-  original: Record<string, unknown>
+export interface BuildAccepted {
+  ok?: boolean
+  build_id: number
+  profile_id: number
+  status: string
+  trigger: string
+  queued: boolean
+}
+
+export interface BuildCancelled extends BuildItem {
+  ok?: boolean
+}
+
+export interface SchedulerRunAccepted {
+  ok?: boolean
+  accepted: boolean
+  service_available: boolean
+  status: string
+  started_at?: string | null
+  message?: string | null
+  detail?: string | null
+}
+
+export interface SourceRefreshResult {
+  source_id: number
+  status: string
+  service_available: boolean
+  message?: string | null
+  checked_at?: string | null
+  version?: string | null
+  catalog_count?: number | null
+  detail?: string | null
+}
+
+export interface RepoUpdateAccepted {
+  ok?: boolean
+  accepted: boolean
+  service_available: boolean
+  status: string
+  message?: string | null
+  detail?: string | null
+}
+
+export interface JustapkTestResult {
+  ok: boolean
+  available: boolean
+  version: string | null
+  returncode?: number
+  detail?: string | null
+}
+
+export interface ResolvedVersion {
+  version: string
+  name?: string | null
+  version_code?: number | null
+  experimental?: boolean
+}
+
+export interface ResolveVersionsResponse {
+  app_id?: number | null
+  package_name?: string | null
+  service_available: boolean
+  versions: ResolvedVersion[]
+  detail?: string | null
+}
+
+export interface MessageResponse {
+  ok: boolean
+  message?: string | null
+}
+
+export interface OriginalUploadResponse {
+  ok?: boolean
+  id?: number
+  app_id?: number
+  version_name?: string | null
+  version_code?: number | null
+  supported?: boolean | null
+  warnings?: string[]
+  [key: string]: unknown
 }

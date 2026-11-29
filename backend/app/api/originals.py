@@ -31,7 +31,6 @@ from app.core.bridge import call
 from app.models.schemas import (
     OriginalApkRead,
     OriginalUploadResponse,
-    dump_json,
     loads_list,
 )
 from app.models.tables import App, OriginalApk, utcnow

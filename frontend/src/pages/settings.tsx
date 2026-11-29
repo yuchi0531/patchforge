@@ -62,8 +62,8 @@ export function SettingsPage() {
   async function saveInterval(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const value = Number(interval)
-    if (!Number.isFinite(value) || value < 15) {
-      toast.error("チェック間隔は 15 分以上で指定してください")
+    if (!Number.isFinite(value) || value < 1) {
+      toast.error("チェック間隔は 1 分以上で指定してください")
       return
     }
     setSavingInterval(true)
@@ -82,13 +82,14 @@ export function SettingsPage() {
     setTesting(true)
     setTestResult(null)
     try {
-      const result = (await api.settings.testJustapk()) as Record<string, unknown>
+      const result = await api.settings.testJustapk()
       setTestResult(JSON.stringify(result, null, 2))
       if (result.ok === false) {
         toast.error("justapk CLI は未検出です。サーバー環境を確認してください")
       } else {
         toast.success("justapk の疎通確認に成功しました")
       }
+      await load()
     } catch (err) {
       const message = err instanceof ApiError ? err.message : "justapk の疎通確認に失敗しました"
       setTestResult(message)
@@ -139,7 +140,7 @@ export function SettingsPage() {
                 <Input
                   id="check-interval"
                   type="number"
-                  min={15}
+                  min={1}
                   value={interval}
                   onChange={(event) => setIntervalValue(event.target.value)}
                 />

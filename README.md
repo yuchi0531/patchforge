@@ -8,6 +8,11 @@ LAN 内専用のパッチバンドル・ビルドサーバー。複数の Morphe
 - 製品名: **PatchForge**（SPEC §2.1/§10 の名称・ブランド制限により "Morphe" の
   名称・ロゴは UI / repo 名 / 成果物名に使わない）
 - スコープ: LAN 専用・単一ユーザー・単一ワーカー（並列ビルドなし）
+- **APKM 必須アプリ（X / Reddit / Instagram 等）も自動取得・自動ビルド**:
+  `justapk download <pkg> --no-convert` を既定経路とし、`.xapk` / `.apkm` / `.apks`
+  の分割バンドルは Morphe CLI の内蔵マージにそのまま渡す。単一 `.apk` しか返さない
+  ソースでは `-s` を切り替えて別ソースへ自動リトライし、手動アップロードは全ソース
+  障害・対象 version 不一致時の任意フォールバック（SPEC §2.2 / §5-6）
 
 > `backend/app/services/`, `backend/app/worker/`, `frontend/` は並行実装の担当範囲。
 > 本 README の API/DB 契約はその実装と接続する前提で書かれている。
@@ -40,7 +45,7 @@ backend/
     main.py            # FastAPI + app.frontend() + /repo 静的配信
     core/              # config(pydantic-settings), db(WAL), security(0600/0700 と セキュリティヘッダ), bridge
     models/            # tables.py(SPEC §4 の10テーブル), schemas.py(API入出力)
-    api/               # auth/sources/apps/patches/profiles/builds/originals/repo/scheduler/settings/static_repo
+    api/               # sources/apps/patches/profiles/builds/originals/repo/scheduler/settings/static_repo
     services/          # (並行担当) sources/acquisition/patcher/publisher/scheduler
     worker/            # (並行担当) DBキュー消費, healthcheck
   tests/test_api.py    # API 単体・結合テスト
@@ -88,13 +93,12 @@ curl -LsSf https://astral.sh/uv/install.sh | sh    # 未導入なら
 
 # 3) 環境変数 / secrets（後述）を設定して起動
 cd backend
-MORPHE_DATA_DIR=../data \
 .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 \
   --proxy-headers --forwarded-allow-ips=127.0.0.1
 
 # 4) ワーカー（別プロセス・単一 concurrency）
 cd backend
-MORPHE_DATA_DIR=../data .venv/bin/python -m app.worker.main
+.venv/bin/python -m app.worker.main
 
 # 5) フロントエンド（並行担当の実装後）
 cd frontend && npm ci && npm run build     # -> frontend/dist（自動でマウントされる）
@@ -113,9 +117,12 @@ caddy run --config Caddyfile
 
 ## 5. 環境変数（`MORPHE_*` はエイリアス、`PATCHBAY_*` が主系）
 
+> 環境変数の接頭辞は既存の `PATCHBAY_` をそのまま使います（`MORPHE_*` を別名で受理）。
+> `PATCHFORGE_*` 接頭辞は実装していません（services/worker も `PATCHBAY_*` を直接読むため）。
+
 | 変数 | 既定 | 説明 |
 |---|---|---|
-| `MORPHE_DATA_DIR` / `PATCHBAY_DATA_DIR` | `<repo>/data` | SQLite・originals・builds・fdroid・keys |
+| `MORPHE_DATA_DIR` / `PATCHBAY_DATA_DIR` | `<repo>/data` | SQLite・originals・builds・fdroid・keys（相対値は repo ルート基準。worker と揃えるため**絶対パス推奨**） |
 | `PATCHBAY_ENVIRONMENT` | `production` | `production`/`development`/`test` |
 | `PATCHBAY_FRONTEND_ENABLED` / `PATCHBAY_FRONTEND_DIST` | `true` / `frontend/dist` | SPA マウント制御 |
 | `MORPHE_KEYSTORE_STORE_PASSWORD` / `MORPHE_KEYSTORE_KEY_PASSWORD` | なし | 出力APK署名 keystore（`data/keys/app.keystore`） |
@@ -166,7 +173,9 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | GET/POST | `/api/apps` | パッケージ重複は 409 |
 | GET/PATCH/DELETE | `/api/apps/{id}` | |
 | POST | `/api/apps/{id}/resolve-versions` | `{versions:[{version,version_code,experimental}]}` |
-| GET | `/api/patches?source_id=&package=` | `{sources:[{source_id,source_name,bundle_id,bundle_version,patches:[...]}]}` |
+| POST | `/api/apps/{id}/verify-cert` | 原本の証明書を `pinned_cert_sha256` に固定 |
+| GET | `/api/patches?source_id=&package=` | `{sources:[...]}`（既定で有効ソースのみ。`include_disabled=true` で含める） |
+| GET | `/api/patches/packages` | カタログ内パッケージ一覧 |
 | GET/POST | `/api/profiles` | 複数ソースは `acknowledged_multi_source=true` 必須（409） |
 | GET/PATCH/DELETE | `/api/profiles/{id}` | |
 | GET/PUT | `/api/profiles/{id}/options` | **配列**。PUT はソース競合 ack を再確認 |
@@ -178,10 +187,15 @@ Compose secrets: `/run/secrets/<field>` を `pydantic-settings(secrets_dir="/run
 | POST | `/api/builds/{id}/retry` / `/cancel` | cancel は `killpg` |
 | GET/HEAD | `/api/builds/{id}/artifact` | `application/vnd.android.package-archive` |
 | POST | `/api/originals` | multipart `app_id` + `file`（package/versionCode/証明書を検証） |
-| GET | `/api/originals?app_id=` | |
+| GET | `/api/originals?app_id=` / `/api/originals/{id}` | 原本一覧・単体取得 |
 | GET | `/api/repo/status` / `POST /api/repo/update` | status は `initialized,repo_url,fingerprint,index_present,apk_count,last_update,...` |
+| GET | `/api/repo/settings` | repo 設定の実効値 + サービス有無 + 秘密フラグ（値は返さない） |
 | GET | `/api/scheduler/status` / `POST /api/scheduler/run` | run は `202` |
-| GET | `/api/settings` / `PATCH /api/settings` | 許可キーのみ（`new_password` は受理のみで無視） |
+| GET | `/api/scheduler/heartbeat` | worker の `worker-heartbeat.json` から `alive/status/pid/current_build_id` |
+| GET/PATCH | `/api/settings` | 許可キーのみ（未知キーは 422） |
+| GET | `/api/settings/schema` | 編集可能キーの一覧 |
+| POST | `/api/settings/justapk-test` | `justapk --version` の疎通確認 |
+| GET | `/api/health` | 死活・DB 疎通（認証なし） |
 | GET/HEAD | `/repo/{path}` | SPA fallback 禁止・Range/ETag/304 |
 
 サービス層（並行実装）が未接続のとき、API は
@@ -252,7 +266,8 @@ TestClient も新規（cookie は使わない）。
   使わない。`matlink/gplaycli`（AGPLv3）は組み込まない。
 - `/repo/*` は **SPA fallback 禁止**（index.html を返すとクライアントの署名検証が
   失敗する）。`static_repo.py` は 404 を plain text で返し、`HEAD`/`Range`/`ETag`
-  を維持する。
+  を維持する。UI の `/repository`（React Router）は通常の SPA fallback 対象で、
+  `/repo` ツリーとは完全に別扱い（`main.py` の catch-all は `/repo*` を除外）。
 
 ## 13. 既知の制約
 
@@ -260,5 +275,8 @@ TestClient も新規（cookie は使わない）。
   `entry.jar` 署名が失敗する（SPEC §2.6 実測）。
 - `justapk` の `-v/--app-version` は実際のバージョンを指定できない
   （取得後に base APK から真の versionCode を読む）。
-- APKM 必須アプリ（X/Instagram/Reddit）は手動アップロード導線が基本。
+- APKM 必須アプリ（X / Instagram / Reddit 等）も自動取得が既定。分割バンドルを返す
+  ソースが無い場合のみ手動アップロード（任意フォールバック）を使う。APKMirror は
+  Cloudflare 制約があるため、自動リトライは `apk20` → `apkpure` → `apkcombo` →
+  `uptodown` → `apkmirror` の順で他ソースを先に試す。
 - 単一ワーカー・直列ビルドのみ（並列実行は非目標）。

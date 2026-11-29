@@ -34,6 +34,7 @@ export function RepoSettingsPage() {
   const [repo, setRepo] = useState<RepoStatus | null>(null)
   const [settings, setSettings] = useState<SettingsData>({})
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [updating, setUpdating] = useState(false)
   const [updateLog, setUpdateLog] = useState<string | null>(null)
@@ -58,6 +59,13 @@ export function RepoSettingsPage() {
         repo_description: String(settingsData?.repo_description ?? repoData?.repo_description ?? ""),
         repo_url: String(repoData?.repo_url ?? settingsData?.repo_url ?? ""),
       })
+    }
+    const failures = [repoResult, settingsResult].filter((result) => result.status === "rejected")
+    if (failures.length === 2) {
+      const first = failures[0] as PromiseRejectedResult
+      setError(first.reason instanceof Error ? first.reason.message : "リポジトリ状態を取得できませんでした")
+    } else {
+      setError(null)
     }
     if (repoResult.status === "rejected") {
       toast.error(repoResult.reason instanceof Error ? repoResult.reason.message : "リポジトリ状態を取得できませんでした")
@@ -94,8 +102,17 @@ export function RepoSettingsPage() {
     setUpdateLog(null)
     try {
       const result = await api.repo.update()
-      setUpdateLog(result.message ?? result.detail ?? `fdroid update: ${result.status}`)
-      toast.success("fdroid update を実行しました")
+      const message = result.message ?? result.detail ?? `fdroid update: ${result.status}`
+      setUpdateLog(message)
+      if (
+        result.service_available === false ||
+        result.status === "error" ||
+        result.status === "unavailable"
+      ) {
+        toast.warning(message)
+      } else {
+        toast.success("fdroid update を実行しました")
+      }
       await load()
     } catch (error) {
       const message = error instanceof ApiError ? error.message : "fdroid update に失敗しました"
@@ -133,6 +150,12 @@ export function RepoSettingsPage() {
           </>
         }
       />
+
+      {error ? (
+        <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">

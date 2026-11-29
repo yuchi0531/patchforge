@@ -196,7 +196,6 @@ def justapk_test(session: SessionDep, settings: SettingsDep) -> dict:
     }
 
 
-settings_test_justapk = justapk_test
 router.add_api_route("/test-justapk", justapk_test, methods=["POST"], response_model=dict, include_in_schema=False)
 
 

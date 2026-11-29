@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Query, Response
-from sqlmodel import Session, delete, func, select
+from sqlmodel import Session, delete, select
 
 from app.api.deps import SessionDep, SettingsDep, conflict, http_error, not_found
 from app.core.bridge import call
@@ -29,7 +29,6 @@ from app.models.schemas import (
     ProfileRead,
     ProfileUpdate,
     dump_json,
-    loads_dict,
     loads_list,
 )
 from app.models.tables import (
@@ -445,19 +444,3 @@ def reset_profile_options(
     session.add(row)
     session.commit()
     return enrich_options(session, payload)
-
-
-@router.get("/{profile_id}/options/meta", response_model=dict)
-def options_meta(profile_id: int, session: SessionDep) -> dict:
-    """Non-array metadata for the options editor (path, init state, bundles)."""
-    row = _find_profile(session, profile_id)
-    payload = read_options(row)
-    bundles = [item.get("meta", {}) for item in payload if isinstance(item, dict)]
-    return {
-        "profile_id": row.id,
-        "options_path": row.options_path,
-        "initialized": bool(payload),
-        "multi_source": len(loads_list(row.enabled_sources_json)) > 1,
-        "bundles": bundles,
-        "count": len(payload),
-    }

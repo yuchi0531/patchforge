@@ -153,7 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="check the build worker heartbeat")
     parser.add_argument("--data-dir", default=None)
     parser.add_argument("--heartbeat", default=None, help="explicit heartbeat file path")
-    parser.add_argument("--max-age", type=float, default=float(os.environ.get("PATCHBAY_HEARTBEAT_MAX_AGE", 120.0)))
+    parser.add_argument("--max-age", type=float, default=float(
+            os.environ.get("PATCHBAY_HEARTBEAT_MAX_AGE")
+            or os.environ.get("PATCHFORGE_HEARTBEAT_MAX_AGE")
+            or 120.0
+        ))
     parser.add_argument("--no-pid-check", action="store_true")
     parser.add_argument("--json", action="store_true", help="print the status as JSON")
     return parser

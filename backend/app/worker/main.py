@@ -29,7 +29,7 @@ import signal
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -106,6 +106,14 @@ def try_import_core_engine():  # pragma: no cover - integration convenience
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
+def _env_first(*names: str, default: str | None = None) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return default
+
+
 @dataclass
 class WorkerSettings:
     poll_interval: float = 5.0
@@ -121,16 +129,46 @@ class WorkerSettings:
     @classmethod
     def from_env(cls, **overrides: Any) -> "WorkerSettings":
         settings = cls(
-            poll_interval=float(os.environ.get("PATCHBAY_WORKER_POLL_INTERVAL", 5.0)),
-            heartbeat_interval=float(os.environ.get("PATCHBAY_WORKER_HEARTBEAT_INTERVAL", 15.0)),
-            scheduler_enabled=os.environ.get("PATCHBAY_WORKER_SCHEDULER", "1") not in {"0", "false", "no"},
-            scheduler_poll_interval=float(
-                os.environ.get("PATCHBAY_WORKER_SCHEDULER_POLL_INTERVAL", 300.0)
+            poll_interval=float(
+                _env_first(
+                    "PATCHBAY_WORKER_POLL_INTERVAL", "PATCHFORGE_WORKER_POLL_INTERVAL",
+                    default="5.0",
+                )
             ),
-            patch_timeout=float(os.environ.get("PATCHBAY_PATCH_TIMEOUT", 1800.0)),
-            options_timeout=float(os.environ.get("PATCHBAY_OPTIONS_TIMEOUT", 300.0)),
-            fdroid_timeout=float(os.environ.get("PATCHBAY_FDROID_TIMEOUT", 900.0)),
-            justapk_timeout=float(os.environ.get("PATCHBAY_JUSTAPK_TIMEOUT", 3600.0)),
+            heartbeat_interval=float(
+                _env_first(
+                    "PATCHBAY_WORKER_HEARTBEAT_INTERVAL",
+                    "PATCHFORGE_WORKER_HEARTBEAT_INTERVAL",
+                    default="15.0",
+                )
+            ),
+            scheduler_enabled=(
+                _env_first(
+                    "PATCHBAY_WORKER_SCHEDULER", "PATCHFORGE_WORKER_SCHEDULER", default="1"
+                )
+                not in {"0", "false", "no"}
+            ),
+            scheduler_poll_interval=float(
+                _env_first(
+                    "PATCHBAY_WORKER_SCHEDULER_POLL_INTERVAL",
+                    "PATCHFORGE_WORKER_SCHEDULER_POLL_INTERVAL",
+                    default="300.0",
+                )
+            ),
+            patch_timeout=float(
+                _env_first("PATCHBAY_PATCH_TIMEOUT", "PATCHFORGE_PATCH_TIMEOUT", default="1800.0")
+            ),
+            options_timeout=float(
+                _env_first("PATCHBAY_OPTIONS_TIMEOUT", "PATCHFORGE_OPTIONS_TIMEOUT", default="300.0")
+            ),
+            fdroid_timeout=float(
+                _env_first("PATCHBAY_FDROID_TIMEOUT", "PATCHFORGE_FDROID_TIMEOUT", default="900.0")
+            ),
+            justapk_timeout=float(
+                _env_first(
+                    "PATCHBAY_JUSTAPK_TIMEOUT", "PATCHFORGE_JUSTAPK_TIMEOUT", default="3600.0"
+                )
+            ),
         )
         for key, value in overrides.items():
             if value is not None:
@@ -141,6 +179,10 @@ class WorkerSettings:
 # ---------------------------------------------------------------------------
 # Build bookkeeping
 # ---------------------------------------------------------------------------
+class _BuildCanceled(RuntimeError):
+    """Internal control-flow: the API marked the build canceled mid-pipeline."""
+
+
 class BuildFailure(RuntimeError):
     def __init__(self, step: str, message: str, *, exit_code: int | None = None) -> None:
         super().__init__(message)
@@ -183,6 +225,14 @@ def set_build_status(
     message: str | None = None,
     commit: bool = True,
 ) -> None:
+    # The API can set ``canceled`` from its own session/connection; re-read the
+    # row before overwriting the status so a cancel is never lost.
+    try:
+        session.refresh(build)
+    except Exception:  # pragma: no cover - row deleted mid-build
+        pass
+    if build.status == "canceled" and status not in {"canceled", "failed"}:
+        raise _BuildCanceled(f"build {build.id} was canceled")
     build.status = status
     session.add(build)
     if message:
@@ -246,6 +296,36 @@ def claim_next_build(session: Session) -> Build | None:
 # ---------------------------------------------------------------------------
 # Executor
 # ---------------------------------------------------------------------------
+def force_patch_allowed(app: App) -> bool:
+    """SPEC §6: ``--force`` only for ``version_policy=force_latest``."""
+    return (getattr(app, "version_policy", "latest_supported") or "").strip() == "force_latest"
+
+
+def _keystore_key(payload: Mapping[str, Any]) -> tuple:
+    keystore = payload.get("keystore") if isinstance(payload, Mapping) else None
+    if not isinstance(keystore, Mapping):
+        return ()
+    return (str(keystore.get("sha256") or ""), str(keystore.get("alias") or ""))
+
+
+def _bundle_key(payload: Mapping[str, Any]) -> tuple:
+    """Bundle identity used by dedupe (source + version + sha256)."""
+    entries = payload.get("bundles") if isinstance(payload, Mapping) else None
+    if not isinstance(entries, list):
+        return ()
+    return tuple(
+        sorted(
+            (
+                int(entry.get("source_id") or 0),
+                str(entry.get("version") or ""),
+                str(entry.get("sha256") or ""),
+            )
+            for entry in entries
+            if isinstance(entry, dict)
+        )
+    )
+
+
 def _json_dump(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=False)
 
@@ -344,6 +424,19 @@ class BuildExecutor:
             return False
         return self._runner.cancel()
 
+    async def _heartbeat_loop(self, build_id: int) -> None:
+        interval = max(5.0, float(self.settings.heartbeat_interval))
+        try:
+            while True:
+                write_heartbeat(
+                    self.paths.heartbeat_path,
+                    status="working",
+                    current_build_id=build_id,
+                )
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            raise
+
     def _morphe_env(self) -> dict[str, str]:
         env = {
             "MORPHE_DATA_DIR": str(self.paths.morphe_data_dir),
@@ -367,6 +460,7 @@ class BuildExecutor:
     async def execute(self, build_id: int) -> bool:
         session = self.session_factory()
         self.current_build_id = build_id
+        heartbeat_task: asyncio.Task | None = None
         try:
             build = session.get(Build, build_id)
             if build is None:
@@ -383,6 +477,8 @@ class BuildExecutor:
             build_dir = self.paths.build_dir(build_id)
             build_dir.mkdir(parents=True, exist_ok=True)
             log_path = build_dir / "log.txt"
+            # Long Java runs must not make the worker look dead to healthcheck.
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop(build_id))
 
             try:
                 profile = session.get(Profile, build.profile_id)
@@ -395,6 +491,15 @@ class BuildExecutor:
                     )
                 await self._pipeline(session, build, app, profile, build_dir, log_path)
                 return True
+            except _BuildCanceled:
+                session.refresh(build)
+                build.finished_at = build.finished_at or _now()
+                session.add(build)
+                session.commit()
+                append_build_log(
+                    session, build, step="cancel", level="warn", message="build canceled"
+                )
+                return False
             except BuildFailure as failure:
                 self._fail(session, build, failure)
                 return False
@@ -418,6 +523,9 @@ class BuildExecutor:
                 )
                 return False
         finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
             self._runner = None
             self.current_build_id = None
             session.close()
@@ -431,6 +539,27 @@ class BuildExecutor:
         status: str = "failed",
         log_detail: str | None = None,
     ) -> None:
+        try:
+            session.refresh(build)
+        except Exception:  # pragma: no cover
+            pass
+        if build.status == "canceled" and status != "canceled":
+            # The API canceled the build while a step was running; keep the
+            # terminal state and only record why the step stopped.
+            build.finished_at = _now()
+            build.pid = None
+            session.add(build)
+            session.add(
+                BuildLog(
+                    build_id=int(build.id or 0),
+                    step=failure.step,
+                    level="warn",
+                    message=f"step stopped after cancel: {failure.message}"[:4000],
+                    created_at=_now(),
+                )
+            )
+            session.commit()
+            return
         build.status = status
         build.error = f"{failure.step}: {failure.message}"[:2000]
         build.finished_at = _now()
@@ -483,6 +612,7 @@ class BuildExecutor:
             context["bundles"],
             supported_versions=[version.version_name for version in versions],
             profile_hash=profile_hash,
+            keystore=scheduler.keystore_descriptor(self.paths),
         )
         build.bundle_versions_json = _json_dump(fingerprint)
         session.add(build)
@@ -577,7 +707,7 @@ class BuildExecutor:
         set_build_status(session, build, "running", step="merge-options", message="merging options")
         options_path = scheduler.resolve_options_path(profile, self.paths)
         if options_path is None:
-            options_path = self.paths.profiles / f"profile-{int(profile.id or 0)}.json"
+            options_path = self.paths.profiles / str(int(profile.id or 0)) / "options.json"
             profile.options_path = str(options_path)
             session.add(profile)
             session.commit()
@@ -648,7 +778,13 @@ class BuildExecutor:
     ) -> acquisition.AcquisitionResult:
         set_build_status(session, build, "fetching", step="acquire", message="acquiring original APK")
         supported = sources.supported_version_names(app)
-        force_latest = (getattr(app, "version_policy", "latest_supported") or "") == "force_latest"
+        force_latest = force_patch_allowed(app)
+        if not force_latest and not supported:
+            raise BuildFailure(
+                "acquire",
+                "supported version list is empty; run list-versions before acquiring "
+                "(or set version_policy=force_latest)",
+            )
         manual_path = None
         if (getattr(app, "acquisition_source", "justapk") or "justapk").lower() in {"manual", "upload"}:
             original = session.exec(
@@ -670,17 +806,58 @@ class BuildExecutor:
             supported_versions=supported,
             force_latest=force_latest,
             require_supported=not force_latest,
+            required_input_type=getattr(app, "required_input_type", None),
             env=self._morphe_env(),
             timeout=self.settings.justapk_timeout,
             log_path=build_dir / "acquire.log",
         )
+        result = None
         try:
             adapter = acquisition.adapter_for(
                 getattr(app, "acquisition_source", "justapk"), manual_path=manual_path
             )
             result = await adapter.acquire(request)
         except Exception as exc:  # noqa: BLE001
-            raise BuildFailure("acquire", str(exc)) from exc
+            # Automatic acquisition failed (all sources exhausted, unsupported
+            # latest version, split-bundle mismatch, ...).  If a verified original
+            # for a supported version is already cached, build from it instead
+            # (SPEC §2.2: manual upload is the safety net).
+            result = await self._fallback_acquire(
+                session,
+                build,
+                app,
+                request,
+                supported,
+                reason=f"automatic acquisition failed ({type(exc).__name__}: {exc})",
+            )
+            if result is None:
+                raise BuildFailure("acquire", str(exc)) from exc
+
+        required_input = (getattr(app, "required_input_type", None) or "").strip().lower()
+        if (
+            required_input in acquisition.SPLIT_BUNDLE_CONTAINERS
+            and not acquisition.is_split_bundle_container(result.container)
+        ):
+            # The app requires a split bundle but justapk only returned a single
+            # .apk.  Prefer a cached split original for the same supported version.
+            split_original = self._verified_original(
+                session, app, supported, require_split=True
+            )
+            if split_original is not None:
+                switched = await self._fallback_acquire(
+                    session,
+                    build,
+                    app,
+                    request,
+                    supported,
+                    reason=(
+                        f"required_input_type={required_input} but the downloaded artifact is "
+                        f"a single .{result.container}"
+                    ),
+                    row=split_original,
+                )
+                if switched is not None:
+                    result = switched
 
         identity = result.identity
         build.upstream_version_code = identity.version_code
@@ -729,12 +906,88 @@ class BuildExecutor:
         )
         return result
 
+    def _verified_original(
+        self,
+        session: Session,
+        app: App,
+        supported_versions: Sequence[str] | None,
+        *,
+        require_split: bool = False,
+    ) -> OriginalApk | None:
+        """Newest cached original that is verified and in the supported list."""
+        if not supported_versions:
+            return None
+        wanted = {str(version) for version in supported_versions}
+        rows = session.exec(
+            select(OriginalApk)
+            .where(OriginalApk.app_id == app.id)
+            .order_by(OriginalApk.id.desc())  # type: ignore[arg-type]
+        ).all()
+        for row in rows:
+            if not row.path or not Path(row.path).is_file():
+                continue
+            if getattr(row, "verified_at", None) is None:
+                continue
+            if str(row.version_name or "") not in wanted:
+                continue
+            if require_split and not acquisition.is_split_bundle_container(
+                str(row.ext or "").lstrip(".")
+            ):
+                continue
+            return row
+        return None
+
+    async def _fallback_acquire(
+        self,
+        session: Session,
+        build: Build,
+        app: App,
+        request: acquisition.AcquisitionRequest,
+        supported_versions: Sequence[str] | None,
+        *,
+        reason: str,
+        row: OriginalApk | None = None,
+    ) -> acquisition.AcquisitionResult | None:
+        """Re-verify a cached original; ``None`` when nothing usable exists."""
+        candidate = row or self._verified_original(session, app, supported_versions)
+        if candidate is None:
+            return None
+        append_build_log(
+            session,
+            build,
+            step="acquire",
+            level="warn",
+            message=(
+                f"{reason}; falling back to verified original "
+                f"version={candidate.version_name} code={candidate.version_code} "
+                f"path={candidate.path}"
+            )[:800],
+        )
+        fallback_request = replace(request, input_path=Path(candidate.path), source=None)
+        try:
+            return await acquisition.ManualUploadAdapter(
+                input_path=candidate.path
+            ).acquire(fallback_request)
+        except Exception as exc:  # noqa: BLE001 - the caller decides
+            append_build_log(
+                session,
+                build,
+                step="acquire",
+                level="error",
+                message=f"fallback original failed: {exc}"[:800],
+            )
+            return None
+
     # .. step 4 (final dedupe) -------------------------------------------
     async def _dedupe(self, session: Session, build: Build, profile: Profile, input_path: Path) -> None:
         payload = json.loads(build.bundle_versions_json or "{}")
+        if not isinstance(payload, dict):
+            payload = {}
         key = (
+            _bundle_key(payload),
             payload.get("supported_fingerprint"),
             payload.get("profile_hash"),
+            _keystore_key(payload),
             build.upstream_version_code,
         )
         published = session.exec(
@@ -751,10 +1004,14 @@ class BuildExecutor:
                 previous_payload = json.loads(previous.bundle_versions_json or "{}")
             except (TypeError, ValueError):
                 previous_payload = {}
+            if not isinstance(previous_payload, dict):
+                previous_payload = {}
             if (
-                previous_payload.get("supported_fingerprint") == key[0]
-                and previous_payload.get("profile_hash") == key[1]
-                and previous.upstream_version_code == key[2]
+                _bundle_key(previous_payload) == key[0]
+                and previous_payload.get("supported_fingerprint") == key[1]
+                and previous_payload.get("profile_hash") == key[2]
+                and _keystore_key(previous_payload) == key[3]
+                and previous.upstream_version_code == key[4]
             ):
                 message = f"dedupe: identical to published build {previous.id} (no re-publish)"
                 append_build_log(session, build, step="dedupe", message=message)
@@ -804,7 +1061,7 @@ class BuildExecutor:
             keystore=keystore,
             scratch_dir=build_dir / "scratch",
             build_dir=build_dir,
-            force=bool(getattr(profile, "force", False)),
+            force=force_patch_allowed(app),
             timeout=self.settings.patch_timeout,
             morphe_data_dir=self.paths.morphe_data_dir,
             env=self._morphe_env(),
@@ -878,6 +1135,12 @@ class BuildExecutor:
             raise BuildFailure(
                 "verify",
                 "apksigner verify failed: " + (signer.detail or "unknown error")[:2000],
+            )
+        if not signer.cert_sha256:
+            raise BuildFailure(
+                "verify",
+                "apksigner did not report the signer certificate SHA-256; "
+                "AllowedAPKSigningKeys cannot be generated",
             )
         try:
             identity = acquisition.read_identity(outcome.output_path)
@@ -1171,11 +1434,15 @@ async def worker_loop(
         if (
             scheduler_runner is not None
             and settings.scheduler_enabled
+            and not settings.once
             and time.monotonic() - last_scheduler_poll >= settings.scheduler_poll_interval
         ):
             last_scheduler_poll = time.monotonic()
             try:
-                await scheduler_runner()
+                # Honour ``scheduler_interval_minutes`` / ``next_check_at``: the
+                # loop ticks every few minutes, the scan itself is 6h by default.
+                if scheduler_due(session_factory, paths=paths):
+                    await scheduler_runner()
             except Exception:  # noqa: BLE001 - scheduler faults must not stop the queue
                 logger.exception("scheduler pass failed")
 
@@ -1191,8 +1458,7 @@ async def worker_loop(
             continue
 
         await executor.execute(int(build.id or 0))
-        if settings.once:
-            break
+
 
     write_heartbeat(paths.heartbeat_path, status="stopped")
 
@@ -1320,9 +1586,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         wake_event = asyncio.Event()
         register_notify_hook(lambda _build_id: wake_event.set())
         loop = asyncio.get_running_loop()
+        def _request_stop() -> None:
+            # Cancel the running patch process group before shutting down.
+            executor.cancel_current()
+            stop_event.set()
+
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
-                loop.add_signal_handler(sig, stop_event.set)
+                loop.add_signal_handler(sig, _request_stop)
             except (NotImplementedError, RuntimeError):  # pragma: no cover - Windows
                 pass
         if args.scan:

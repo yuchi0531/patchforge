@@ -26,7 +26,7 @@ from typing import Any, Mapping, Sequence
 import yaml
 
 from . import proc
-from .paths import Paths, default_paths, resolve_apksigner, resolve_fdroid
+from .paths import Paths, core_settings, default_paths, resolve_apksigner, resolve_fdroid
 from .proc import ProcessResult, run_process
 
 
@@ -68,13 +68,27 @@ class PlacementResult:
     sha256: str = ""
 
     def restore(self) -> bool:
-        """Put the previous APK back (used when the index step fails)."""
+        """Put the previous APK back (used when the index step fails).
 
-        if self.backup and self.backup.is_file():
+        * replaced: restore the backup (or remove the new file if the backup
+          was lost) so the repo only ever contains a build that produced a
+          valid index.
+        * not replaced: remove the newly placed APK — leaving an unindexed
+          artifact behind would be picked up by the next successful update
+          even though this build failed.
+        """
+        if self.replaced and self.backup and self.backup.is_file():
             os.replace(self.backup, self.destination)
             return True
-        if self.replaced and self.destination.exists():
-            self.destination.unlink()
+        try:
+            self.destination.unlink(missing_ok=True)
+        except OSError:
+            return False
+        if self.backup and self.backup.is_file():
+            try:
+                self.backup.unlink(missing_ok=True)
+            except OSError:
+                pass
         return True
 
 
@@ -200,8 +214,11 @@ def render_metadata(
     summary_text = (summary or "").strip()
     if not summary_text:
         raise PublisherError("Summary is required for fdroid metadata")
+    category_list = (
+        [categories] if isinstance(categories, str) else list(categories or [])
+    ) or ["Internet"]
     payload: dict[str, Any] = {
-        "Categories": list(categories or ["Internet"]),
+        "Categories": category_list, 
         "License": license or "Unknown",
         "Summary": summary_text[:80],
         "Description": (description or summary_text)[:4000],
@@ -283,19 +300,15 @@ def check_apksigner(apksigner: str | None = None) -> str:
 
 
 def _load_core_settings():
-    """Lazily import ``app.core.config.Settings`` (API process only)."""
-    try:
-        from app.core.config import get_settings
-
-        return get_settings()
-    except Exception:  # pragma: no cover - standalone/worker mode
-        return None
+    """Cached ``app.core.config.Settings`` (API process only)."""
+    return core_settings()
 
 
 def ensure_fdroid_layout(
     fdroid_dir: str | Path,
     *,
     settings: object | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Create ``config.yml`` (0600), ``repo/`` and ``metadata/`` when missing.
 
@@ -321,7 +334,17 @@ def ensure_fdroid_layout(
     alias = str(getattr(resolved, "repo_key_alias", "repo") or "repo")
     dname = str(getattr(resolved, "repo_key_dname", "CN=PatchForge Repository") or "")
     created["keystore_created"] = ensure_repo_keystore(
-        keystore_path=Path(keystore_path), alias=alias, dname=dname
+        keystore_path=Path(keystore_path),
+        alias=alias,
+        dname=dname,
+        storepass=(
+            (env or {}).get(REPO_STOREPASS_ENV)
+            or (env or {}).get("PATCHFORGE_REPO_KEYSTOREPASS")
+        ),
+        keypass=(
+            (env or {}).get(REPO_KEYPASS_ENV)
+            or (env or {}).get("PATCHFORGE_REPO_KEYPASS")
+        ),
     )
     write_config_yml(
         config_path,
@@ -411,10 +434,16 @@ async def run_fdroid_update(
     directory = Path(fdroid_dir)
     if not directory.is_dir():
         raise PublisherError(f"fdroid directory does not exist: {directory}")
-    check_apksigner()
-    ensure_fdroid_layout(directory)
+    run_env = dict(env or {})
+    check_apksigner(run_env.get("PATCHBAY_APKSIGNER") or run_env.get("PATCHFORGE_APKSIGNER"))
+    ensure_fdroid_layout(directory, env=run_env)
     first_run = not index_exists(directory / "repo")
-    binary = fdroid_bin or resolve_fdroid()
+    binary = (
+        fdroid_bin
+        or run_env.get("PATCHBAY_FDROID_BIN")
+        or run_env.get("PATCHFORGE_FDROID_BIN")
+        or resolve_fdroid()
+    )
     args: list[str] = [binary, "update"]
     if create_metadata:
         args.append("-c")
@@ -445,6 +474,16 @@ async def run_fdroid_update(
 
 REPO_STOREPASS_ENV = "PATCHBAY_REPO_KEYSTOREPASS"
 REPO_KEYPASS_ENV = "PATCHBAY_REPO_KEYPASS"
+REPO_STOREPASS_ALIASES = (REPO_STOREPASS_ENV, "PATCHFORGE_REPO_KEYSTOREPASS")
+REPO_KEYPASS_ALIASES = (REPO_KEYPASS_ENV, "PATCHFORGE_REPO_KEYPASS")
+
+
+def _env_first(names: Sequence[str]) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
 
 
 def ensure_repo_keystore(
@@ -467,8 +506,8 @@ def ensure_repo_keystore(
     target = Path(keystore_path)
     if target.is_file() and target.stat().st_size > 0:
         return False
-    store = storepass or os.environ.get(REPO_STOREPASS_ENV)
-    key = keypass or os.environ.get(REPO_KEYPASS_ENV) or store
+    store = storepass or _env_first(REPO_STOREPASS_ALIASES)
+    key = keypass or _env_first(REPO_KEYPASS_ALIASES) or store
     if not store:
         # Without a password we cannot create it; fdroid will do so itself if
         # its config references a password it can resolve.
@@ -608,6 +647,11 @@ async def publish_apk(
     metadata_dir = fdroid_dir / "metadata"
     metadata_dir.mkdir(parents=True, exist_ok=True)
 
+    if not request.signer_sha256:
+        raise PublisherError(
+            "the patched APK has no readable signer certificate; refusing to publish "
+            "without AllowedAPKSigningKeys (apksigner verify --print-certs failed)"
+        )
     placement = place_apk(
         repo_dir=repo_dir,
         package_name=request.output_package_name,
@@ -615,45 +659,82 @@ async def publish_apk(
         source_apk=request.signed_apk,
     )
 
-    metadata_path = write_metadata_yml(
-        metadata_dir / f"{request.output_package_name}.yml",
-        categories=request.categories or ("Internet",),
-        license=request.license or "Unknown",
-        summary=request.summary or request.app_name or request.output_package_name,
-        description=request.description,
-        website=request.website,
-        source_code=request.source_code,
-        allowed_signing_keys=[request.signer_sha256] if request.signer_sha256 else [],
-        current_version_code=request.output_version_code,
-        archive_policy="None",
-    )
+    metadata_path = metadata_dir / f"{request.output_package_name}.yml"
+    previous_metadata = metadata_path.read_bytes() if metadata_path.is_file() else None
+
+    def _restore_metadata() -> None:
+        try:
+            if previous_metadata is None:
+                metadata_path.unlink(missing_ok=True)
+            else:
+                metadata_path.write_bytes(previous_metadata)
+        except OSError:
+            pass
+
+    try:
+        write_metadata_yml(
+            metadata_path,
+            categories=request.categories or ("Internet",),
+            license=request.license or "Unknown",
+            summary=request.summary or request.app_name or request.output_package_name,
+            description=request.description,
+            website=request.website,
+            source_code=request.source_code,
+            allowed_signing_keys=[request.signer_sha256] if request.signer_sha256 else [],
+            current_version_code=request.output_version_code,
+            archive_policy="None",
+        )
+    except Exception:
+        placement.restore()
+        _restore_metadata()
+        raise
 
     first_run = not index_exists(repo_dir)
-    update = await run_fdroid_update(
-        fdroid_dir=fdroid_dir,
-        create_metadata=first_run,
-        create_key=first_run,
-        timeout=request.timeout,
-        env=request.env,
-        log_path=request.log_path,
-    )
-    if not update.ok:
-        # Keep the last published artifact: restore the previous APK and try to
-        # rebuild the index without the failed one.
-        placement.restore()
-        rollback = await run_fdroid_update(
+    try:
+        update = await run_fdroid_update(
             fdroid_dir=fdroid_dir,
-            create_metadata=False,
+            create_metadata=first_run,
+            create_key=first_run,
             timeout=request.timeout,
             env=request.env,
-            log_path=None,
+            log_path=request.log_path,
         )
+    except Exception as exc:
+        # The run itself blew up (missing fdroid/apksigner, bad config, ...):
+        # never leave the new APK/metadata in place for a later index run.
+        placement.restore()
+        _restore_metadata()
+        raise PublisherError(f"fdroid update could not run: {exc}") from exc
+
+    if not update.ok:
+        # Keep the last published artifact: restore the previous APK/metadata and
+        # try to rebuild the index without the failed one.
+        placement.restore()
+        _restore_metadata()
+        rollback_ok = False
+        try:
+            rollback = await run_fdroid_update(
+                fdroid_dir=fdroid_dir,
+                create_metadata=False,
+                timeout=request.timeout,
+                env=request.env,
+                log_path=None,
+            )
+            rollback_ok = rollback.ok
+        except Exception:  # pragma: no cover - best effort rollback
+            rollback_ok = False
         raise PublisherError(
             "fdroid update failed "
             f"(exit={update.returncode}, timed_out={update.timed_out}); "
             f"previous artifact restored={placement.replaced}. "
-            f"rollback_update_ok={rollback.ok}. Output: {update.tail(2500)}"
+            f"rollback_update_ok={rollback_ok}. Output: {update.tail(2500)}"
         )
+
+    if placement.backup and placement.backup.is_file():
+        try:
+            placement.backup.unlink()
+        except OSError:
+            pass
 
     return PublishResult(
         apk_path=placement.destination,
@@ -701,11 +782,12 @@ async def update_repo(
     timeout: float = 900.0,
     paths: Paths | None = None,
     settings: object | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """API-facing one-shot ``fdroid update`` (``POST /api/repo/update``)."""
     resolved_paths = paths or default_paths()
     directory = Path(fdroid_dir) if fdroid_dir else resolved_paths.fdroid
-    ensure_fdroid_layout(directory, settings=settings)
+    ensure_fdroid_layout(directory, settings=settings, env=env)
     result = await run_fdroid_update(
         fdroid_dir=directory,
         create_metadata=not index_exists(directory / "repo"),
@@ -714,6 +796,7 @@ async def update_repo(
         create_key=False,
         fdroid_bin=fdroid_bin,
         timeout=timeout,
+        env=env,
     )
     payload = result.to_dict()
     if not result.ok:

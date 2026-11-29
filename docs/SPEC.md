@@ -59,26 +59,29 @@
 
 ### 2.2 元APKの入手手段（重要: 「最新版」は罠）
 
-パッチは固定バージョン群しか支持する。**`list-versions -x` でサポート対象一覧を取得し、取得したAPKの実際のversionがその中にあるかを照合する**。ただし justapk 0.1.1 は `-v` を指定しても最新版しか取得しない（§2.6）。そのため「対象versionを指定して取得」はできず、**justapk は最新版取得ツールとして使い、対象判定は取得後に行う**。対象外なら手動アップロード（既知の良いversionを置く）または `force_latest` の明示オーバーライドになる。
+パッチは固定バージョン群しか支持する。**`list-versions -x` でサポート対象一覧を取得し、取得したAPKの実際のversionがその中にあるかを照合する**。ただし justapk 0.1.1 は `-v` を指定しても最新版しか取得しない（§2.6）。そのため「対象versionを指定して取得」はできず、**justapk は最新版取得ツールとして使い、対象判定は取得後に行う**。対象外なら（任意の救済手段として）手動アップロード、または `force_latest` の明示オーバーライドになる。
+
+**APKM を要求するパッチ（X / Reddit / Instagram 等）でも取得は自動化する。** `justapk download <pkg> --no-convert` を既定経路とし、分割バンドルは Morphe CLI の内蔵マージに渡す。手動アップロードは「APKM 必須アプリの基本手段」ではなく、**全ソース障害・対象version不一致時の任意フォールバック**に位置づける（§5-6）。
 
 | 手段 | 評価（2026-11-29） | 用途 |
 |---|---|---|
 | **`justapk` 0.1.1 (Python 3.11+, MIT)** | **本サーバーの主経路に採用**。6ソース（APK20 / F-Droid / APKPure / APKMirror / Uptodown / APKCombo）を自動フォールバック。ログイン不要、`-s <source>` でソース固定、`info` と `download` が JSON 出力（`path`, `package`, `version`, `source`, `size`, `sha256`）。**実地検証済み**（§2.6）。ただし **`-v` はバージョン指定として機能しない**（後述）。 | **自動取得の既定（最新版を取得）** |
-| APKMirror（`apkmirror-dl`, `apkmd`, `monsivamon/twitter-apk`） | APKM の唯一の実用源だが Cloudflare Turnstile で自動化が脆弱。`monsivamon/twitter-apk` は自動CIを諦め手動ビルドへ移行済み。justapk の APKMirror ソースも同じ制約を受ける。 | **piko/Reddit用の手動アップロードが基本** |
+| APKMirror（`apkmirror-dl`, `apkmd`, `monsivamon/twitter-apk`） | APKM の代表的な源だが Cloudflare Turnstile で自動化が脆弱。`monsivamon/twitter-apk` は自動CIを諦め手動ビルドへ移行済み。justapk の APKMirror ソースも同じ制約を受ける。 | **補助ソース**（他ソースで分割バンドルが取れない場合の自動フォールバック先） |
 | `EFForg/apkeep` 1.1.0 (MIT) | 保守は良好だが Googleアカウント＋AAS token が必要。Play は最新のみでバージョン指定不可。justapk で取得できない場合の任意代替。 | 任意の補助取得 |
 | `vichhka-git/gplay-cli` (Rust v0.1.0) | version指定可だが Aurora配布エンドポイントが `403`/DNS応答なしを実測。未検証。 | 任意の補助取得（失敗前提） |
 | `matlink/gplaycli` (PyPI 3.29, 2020) | **使用しない**。トークン配布サーバ 404、認証情報ログイン破綻、Python 3.12+ で protobuf クラッシュ、2021年以降更新なし。**AGPLv3**。 | × |
-| WebUI手動アップロード | 最も確実。全認証・スクレイピング障害の救済経路。 | **必須の保険** |
+| WebUI手動アップロード | 最も確実だが既定手段ではない。全ソース障害・対象version不一致時の救済経路。 | **任意フォールバック**（UI 導線は用意する） |
 
 **設計判断**
 
 - `AcquisitionAdapter` で抽象化し、アプリごとに `acquisition_source`（**`justapk`** / `manual`、任意で `apkeep`）と `required_input_type` を設定する。
-- 既定は **justapk で自動取得 → 検証NGなら手動アップロードを促す**。
+- 既定は **justapk で自動取得**（`required_input_type` が APKM のアプリも含む）。検証NG・全ソース失敗時のみ、任意のフォールバックとして手動アップロードを案内する。
 - justapk は**常に `--no-convert` で呼び、XAPK/APKS のマージは Morphe CLI に任せる**。既定の `convert` は APKEditor で単一APKにして**デバッグ鍵で再署名**するため、パッチ対象の署名ピンと衝突する。
 - **重要（実測）: justapk の `-v/--app-version` は「指定バージョンをダウンロード」しない。** ソース実装を確認したところ `apk20` / `apkpure` / `uptodown` / `apkmirror` は `version` 引数を**ファイル名のラベルにだけ使い**、実際は常に最新を取得する。実際に `-v 21.30.216` を指定したところ、中身は `21.47.483`（versionCode `1561317016`）の XAPK が `com.google.android.youtube-21.30.216.xapk` という名前で保存された。**バージョン指定が真正に効くのは `fdroid` ソースのみ**。
 - したがって取得は **「最新版を取る」を基本とし、実際のバージョンはダウンロード物から読み取る**。justapk の出力 JSON の `version` やファイル名は信頼しない。XAPKなら `manifest.json` の `version_name`/`version_code`、あるいは base APK のマニフェスト（`androguard` 等）を真実とする。パッチ後は Morphe CLI の `result.json.packageVersion` とも照合する。
 - 取得した最新版が `list-versions -x` の対象に無い場合は `force_latest` を明示したときだけ `--force` でパッチし、既定では手動アップロード待ちにする（§5）。
-- piko / Reddit のように `apkFileType=APKM` のパッチでは、justapk が返す `.xapk`/`.apk` を Morphe CLI に渡す挙動を実地検証した（§2.6）。YouTube の XAPK はそのままパッチ成功。APKM 指定のアプリは対象アプリで個別確認する。
+- **APKM 必須アプリも自動取得を既定とする**: `com.twitter.android` / `com.reddit.frontpage` / `com.instagram.android` など `apkFileType=APKM` のパッチ対象は、`justapk download <pkg> --no-convert` の複数ソース自動フォールバック（`apk20` / `apkpure` / `apkcombo` / `uptodown` / `apkmirror` 等）で `.xapk` / `.apkm` / `.apks` の分割バンドルを取得し、**Morphe CLI の内蔵マージへ直接渡す**（APKEditor 等での事前マージは行わない）。YouTube の XAPK を Morphe CLI がそのままパッチできることは実測済み（§2.6）。
+- **分割バンドルが取れないソースは自動で次へ**: 単一 `.apk` しか返さないソースに当たった場合、`required_input_type=apkm` のアプリでは `-s <source>` を切り替えて**別ソースへ自動リトライ**し、分割バンドルが得られるまで候補を順に試す。全ソース失敗時のみビルドを `failed` にして手動アップロードを案内する。
 - **取り込み検証は必須**（改ざん防止とバージョン不一致防止）:
 
 ```bash
@@ -160,7 +163,7 @@ java -jar APKEditor.jar m -i splits/ -o merged.apk
 | 初回 | `fdroid init` → `repo/`, `config.yml`(0600), repo署名鍵（`~/.local/share/fdroidserver/keystore.jks`、実体はPKCS12）。 |
 | 日次 | `cp <signed.apk> repo/<applicationId>_<versionCode>.apk` → `fdroid update -c`（メタデータ雛形、初回のみ）→ **`fdroid update`**。**`fdroid publish` はソースビルド用で実行しない**。 |
 | 生成物 | `index-v1.json` + 署名済み `index-v1.jar`, `index-v2.json`, `entry.json`, `entry.jar`, `diff/<ts>.json`, `icons*/`, レガシー `index.xml`/`index.jar`。 |
-| 設定 | **`repo_url` は `/repo` で終わる**。例 `https://morphe.lan/fdroid/repo`。`repo_name`, `repo_description`, `repo_keyalias`, `keystore`, `keystorepass`, `keypass`, `keydname`。パスワードは `{env: VAR}` 参照可。**`signed_binaries` という設定は存在しない**。 |
+| 設定 | **`repo_url` は `/repo` で終わる**。例 `https://patchforge.lan/fdroid/repo`。`repo_name`, `repo_description`, `repo_keyalias`, `keystore`, `keystorepass`, `keypass`, `keydname`。パスワードは `{env: VAR}` 参照可。**`signed_binaries` という設定は存在しない**。 |
 | メタデータ | `metadata/<applicationId>.yml`: `Categories`(list), `License`, `Summary`(≤80), `Description`(≤4000), `WebSite`, `SourceCode`, `AllowedAPKSigningKeys`(小文字SHA-256), `UpdateCheckMode: Static`, `ArchivePolicy`, `CurrentVersionCode`。`repo/*.apk` を走査するためローカルAPKへのパス指定は無い。`Binaries:` はビルド検証用URLなので混同しない。 |
 | 署名 | `fdroid update` が表示する SHA-256指紋（64hex）をクライアント登録URLに付ける: `https://morphe.lan/fdroid/repo?fingerprint=<64HEX>`。鍵/alias/keydname変更はrepo identity変更→全クライアント再登録必要。 |
 | 配信 | `repo/` を静的配信。**SPA fallback は絶対に不可**（クライアントが index.html を掴み署名検証失敗）。`HEAD`、`Content-Length`、`Last-Modified`、`ETag` を正しく返す。APKは Range(206)。MIME: `.apk`=`application/vnd.android.package-archive`, `.jar`=`application/java-archive`, `.json`=`application/json`。indexは短期キャッシュ、APKは immutable。配置は **APK→index の順**（`fdroid deploy` と同じ2段階）。 |
@@ -280,7 +283,7 @@ java -jar APKEditor.jar m -i splits/ -o merged.apk
 3. **Merge options（新着パッチの自動適用）**: 全有効バンドルを `-p` で渡して `options-create -o <profile.options_path>` を**再実行**する。CLI のマージ挙動により、ユーザーが `enabled:false` にしたパッチは維持され、**バンドル更新で増えたパッチは `patches-list.json` の `default` に従って `enabled:true` で追加**される（削除されたパッチは消える）。つまり「当てないパッチを選んでおき、増えたやつは当てる」が標準動作になる（§2.6で実測）
 4. **Resolve supported versions**: `list-versions --patches=<mpp> -f <pkg> -x` で対象version一覧を取得し `app.supported_versions_json` を更新（`-p` は不可）。**パッチ更新で一覧が変わった場合も再ビルド対象**
 5. **Dedupe**: `(app, 実際の upstream versionCode, bundle versions, profile_hash)` が published ならスキップ。**差分が無い場合は何もしない（再公開しない）**。差分は (a) バンドルversion変更、(b) 対象version変更、(c) プロファイル内容変更 のいずれか
-6. **Acquire**: `acquisition_source=justapk` なら `justapk download <pkg> --no-convert` で**最新版**を取得し、出力JSONの `sha256` を記録。**base APK（または XAPK の `manifest.json`）から実際の versionCode/versionName を読み取り**、package・証明書SHA-256とともに検証（§2.2）。取得versionが `supported_versions_json` に無い場合は `force_latest` のときだけ `--force`、既定は手動アップロード待ち。justapk の `-v` は使わない（§2.6）
+6. **Acquire**: `acquisition_source=justapk` なら `justapk download <pkg> --no-convert` で**最新版**を取得し、出力JSONの `sha256` を記録。**APKM を要求するアプリ（X / Reddit / Instagram 等）も同じ自動経路**で、分割バンドル（`.xapk` / `.apkm` / `.apks`）はそのまま Morphe CLI に渡す（事前マージしない）。取得物が単一 `.apk` で `required_input_type=apkm` を満たさない場合は、**別ソースへ `-s` を切り替えて自動リトライ**する。**base APK（または XAPK の `manifest.json`）から実際の versionCode/versionName を読み取り**、package・証明書SHA-256とともに検証（§2.2）。取得versionが `supported_versions_json` に無い場合は `force_latest` のときだけ `--force`、既定は対象外としてビルドを止める（手動アップロードは任意の救済）。justapk の `-v` は使わない（§2.6）
 7. **Patch**: 有効ソース・選択パッチのみでCLI引数を生成して実行（§6）。タイムアウト・.process groupキャンセル・ログストリーミング
 8. **Verify**: `result.json` の失敗パッチ数、出力APKの存在、`apksigner verify --print-certs` を確認
 9. **Publish**: `data/fdroid/repo/<output_package_id>_<versionCode>.apk` へ配置し `metadata/<id>.yml`（`AllowedAPKSigningKeys` に出力署名のSHA-256、`UpdateCheckMode: Static`）を生成 → `fdroid update`（初回のみ `fdroid update -c`）。**配置順は APK→index**。`fdroid publish` はしない
@@ -357,21 +360,38 @@ java -jar <morphe.jar> patch \
 
 | Method | Path | 用途 |
 |---|---|---|
-| GET/POST | `/api/sources` | パッチソース一覧 / 追加 |
-| PATCH | `/api/sources/{id}` | 有効切替・channel変更 |
-| POST | `/api/sources/{id}/refresh` | manifest再取得・カタログ更新 |
-| GET/POST/PATCH | `/api/apps` | アプリ管理（対象version含む） |
-| GET | `/api/patches?source_id=&package=` | カタログ照会 |
-| GET/POST/PATCH | `/api/profiles` | プロファイル管理 |
+| GET/POST | `/api/sources` | パッチソース一覧 / 追加（URL 正規化） |
+| GET/PATCH/DELETE | `/api/sources/{id}` | 取得・有効切替/channel 変更・削除 |
+| POST | `/api/sources/{id}/refresh` | manifest 再取得・カタログ更新 |
+| GET/POST | `/api/apps` | アプリ一覧 / 追加 |
+| GET/PATCH/DELETE | `/api/apps/{id}` | アプリ取得・更新・削除 |
+| POST | `/api/apps/{id}/resolve-versions` | `list-versions -x` の解決結果 |
+| POST | `/api/apps/{id}/verify-cert` | 保存済み原本の証明書を `pinned_cert_sha256` に固定 |
+| GET | `/api/patches?source_id=&package=` | カタログ照会（ソース別グループ。既定で有効ソースのみ、`include_disabled=true` で含む） |
+| GET | `/api/patches/packages` | カタログ内のパッケージ一覧 |
+| GET/POST | `/api/profiles` | プロファイル管理（複数ソースは ack 必須） |
+| GET/PATCH/DELETE | `/api/profiles/{id}` | |
+| GET/PUT | `/api/profiles/{id}/options` | `options.json`（配列）の取得・保存 |
+| POST | `/api/profiles/{id}/options/reset` | `options-create` のマージ再実行 |
 | POST | `/api/builds` | ビルド投入 → `202 {build_id}` |
-| GET | `/api/builds`, `/api/builds/{id}`, `/api/builds/{id}/logs` | 履歴・詳細・ログ（offset対応） |
+| GET | `/api/builds` | 履歴（`status` / `profile_id` / `trigger` / `limit` / `offset`） |
+| GET | `/api/builds/{id}` | 詳細（`{build, logs, artifacts}`） |
+| GET | `/api/builds/{id}/logs?offset=&limit=&source=` | ログ末尾取得（DB / `log.txt`） |
 | POST | `/api/builds/{id}/retry`, `/api/builds/{id}/cancel` | 再実行 / キャンセル（`killpg`） |
-| POST | `/api/originals` | 手動APK/APKMアップロード |
-| GET/POST | `/api/repo/status`, `/api/repo/update` | repo状態 / 手動更新 |
-| GET | `/api/scheduler/status` | 次回チェック时刻、監視中アプリ数、最終チェック結果 |
-| POST | `/api/scheduler/run` | 全監視対象の更新チェックを今すぐ実行 |
-| GET/PATCH | `/api/settings` | 設定 |
-| GET | `/repo/{path:path}` | F-Droid repo 静的配信（Caddy経由、認証なし） |
+| GET/HEAD | `/api/builds/{id}/artifact` | 成果物ダウンロード（HEAD/Range 対応） |
+| GET/POST | `/api/originals` | 手動 APK/APKM アップロード（任意フォールバック）/ 一覧 |
+| GET | `/api/originals/{id}` | 原本 1 件 |
+| GET | `/api/repo/status` / `POST /api/repo/update` | repo 状態 / 手動更新（`fdroid update` 1ショット） |
+| GET | `/api/repo/settings` | repo 設定の実効値・サービス有無・秘密フラグ |
+| GET | `/api/scheduler/status` / `POST /api/scheduler/run` | 次回チェック・監視数・最終結果 / 今すぐ実行 |
+| GET | `/api/scheduler/heartbeat` | worker ハートビート（任意の運用確認） |
+| GET/PATCH | `/api/settings` | 設定（許可キーのみ、未知キーは 422） |
+| GET | `/api/settings/schema` | 編集可能キーの一覧 |
+| POST | `/api/settings/justapk-test` | `justapk --version` の疎通確認 |
+| GET | `/api/health` | 死活・DB 疎通 |
+| GET/HEAD | `/repo/{path:path}` | F-Droid repo 静的配信（Caddy 経由・SPA fallback 禁止） |
+
+すべて**認証なし**（LAN 内専用）。未定義の `/api/*` は 404 を返し、SPA へフォールバックしない。
 
 ---
 
@@ -449,7 +469,7 @@ morphe-server/
 | P1 | Backend: DB、ソース取り込み、対象version解決、DBキュー+Worker、API | `/api/builds` が動く |
 | P2 | WebUI: ソース/アプリ/プロファイル/ビルド画面（shadcn） | UIからビルド投入可 |
 | P3 | 自動化: 定期チェック、更新検知、自動パッチ適用、失敗通知 | **パッチが更新されたアプリが、手動操作なしで再ビルド→repo公開まで完了する** |
-| P4 | 運用強化: Caddy TLS+auth、バックアップ、APKM/手動アップロード導線、複数アプリ | LAN運用可能 |
+| P4 | 運用強化: Caddy TLS（認証なし）、バックアップ、APKM 自動取得/手動アップロード救済、複数アプリ | LAN運用可能 |
 
 ---
 
@@ -475,7 +495,7 @@ morphe-server/
 ## 13. 未確定事項 / 運用判断待ち
 
 1. ~~justapk が返すファイル形式と piko の要求（APKM）の整合性~~ → **解決済み**: YouTube の XAPK を Morphe CLI が直接パッチできることを実測確認（§2.6）。APKM を明示要求するパッチを持つ X/Instagram/Reddit は、対象アプリで個別に同じ検証をする必要がある。
-2. **APKM の自動取得をどこまでやるか**（Cloudflare回避コストが高い）。推奨は UI アップロード中心 + 必要なら `apkmirror-dl` をオプションで。
+2. ~~APKM の自動取得をどこまでやるか~~ → **方針確定**: APKM 必須アプリ（X / Reddit / Instagram 等）も justapk `--no-convert` による自動取得を既定とする。複数ソース自動フォールバックで分割バンドルを取得し、単一 `.apk` しか返らないソースは別ソースへ自動リトライ、分割バンドルは Morphe CLI の内蔵マージに直接渡す。手動アップロードは全ソース障害・対象version不一致時の**任意フォールバック**。残るリスクは APKMirror の Cloudflare 制約のみで、その場合も他ソースを先に試す。
 3. **package id の扱い**: 別ID（推奨）にするか、同一IDで署名不一致を利用者に説明するか。プロファイルの `output_package_id` 既定値をどのpatchで実現するか（「Change package name」系patchの有無を対象バージョンで確認）。
 4. ~~experimental version を追うか~~ → **解決済み**: `list-versions -x` に含まれるversionは experimental フラグに関わらずパッチ可能（実測 21.47.483 で128パッチ成功）。`version_policy=latest_supported` を既定とする。
 5. **experimental と stable の両方を同じrepoに置くか**（同名アプリの競合を避けるため applicationId を分ける案）。

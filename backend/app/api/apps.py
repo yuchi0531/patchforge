@@ -2,7 +2,13 @@
 
 ``supported_versions`` caches ``list-versions -x``; ``version_policy`` decides
 whether an unsupported latest upstream version may be patched with ``--force``
-(``force_latest``) or must wait for a manual upload (``latest_supported``).
+(``force_latest``) or is rejected as out of range (``latest_supported``).
+
+APKM-required apps (X / Reddit / Instagram ...) are **not** special-cased here:
+``acquisition_source`` defaults to ``justapk`` for them too, the worker always
+passes ``--no-convert`` and hands split bundles to the Morphe CLI merger, and it
+retries another source when a source only returns a single ``.apk``.  ``manual``
+upload is a rescue path, not the default (SPEC §2.2 / §5-6).
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ from app.models.schemas import (
     dump_json,
     loads_list,
 )
-from app.models.tables import App, Artifact, Build, BuildLog, OriginalApk, Profile, utcnow
+from app.models.tables import App, Artifact, Build, BuildLog, OriginalApk, Profile
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
 
@@ -215,12 +221,6 @@ def resolve_versions(app_id: int, session: SessionDep, settings: SettingsDep) ->
     )
 
 
-@router.post("/{app_id}/check-supported", response_model=ResolveVersionsResponse)
-def check_supported(app_id: int, session: SessionDep, settings: SettingsDep) -> ResolveVersionsResponse:
-    """Alias kept for clients that call the endpoint by its older name."""
-    return resolve_versions(app_id, session, settings)
-
-
 @router.post("/{app_id}/verify-cert", response_model=MessageResponse)
 def verify_cert(app_id: int, session: SessionDep, settings: SettingsDep) -> MessageResponse:
     """Pin the developer certificate of the newest verified original."""
@@ -241,14 +241,3 @@ def verify_cert(app_id: int, session: SessionDep, settings: SettingsDep) -> Mess
         ok=True,
         message=f"pinned {original.cert_sha256} for {row.package_name}",
     )
-
-
-def apps_metadata_changed(session: Session, app_id: int) -> None:
-    """Touch the app row so scheduler diffing notices metadata edits."""
-    row = session.get(App, app_id)
-    if row is not None:
-        session.add(row)
-        session.commit()
-
-
-__all__ = ["router", "utcnow"] + ["App"]

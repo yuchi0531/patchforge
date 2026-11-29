@@ -39,6 +39,12 @@ CONTAINER_EXTENSIONS = {
     ".apks": "apks",
 }
 
+SPLIT_BUNDLE_CONTAINERS = frozenset({"apkm", "xapk", "apks"})
+"""Containers the Morphe CLI merges internally (SPEC §2.6)."""
+
+SPLIT_BUNDLE_SOURCES = ("apkpure", "apk20", "apkcombo", "uptodown")
+"""justapk sources with a track record of serving split bundles."""
+
 BASE_APK_CANDIDATES = (
     "base.apk",
     "splits/base-master.apk",
@@ -78,6 +84,14 @@ def normalize_fingerprint(value: str | None) -> str:
 def detect_container(path: str | Path) -> str:
     suffix = Path(path).suffix.lower()
     return CONTAINER_EXTENSIONS.get(suffix, "apk" if suffix == ".apk" else suffix.lstrip("."))
+
+
+def is_split_bundle_container(container: str | None) -> bool:
+    return (container or "").strip().lower() in SPLIT_BUNDLE_CONTAINERS
+
+
+def is_split_bundle_artifact(path: str | Path) -> bool:
+    return is_split_bundle_container(detect_container(path))
 
 
 def _zip_names(archive: Path) -> list[str]:
@@ -365,9 +379,12 @@ def is_version_supported(
     names = {str(value) for value in supported_versions}
     if identity.version_name and identity.version_name in names:
         return True
-    # Tolerate a leading "v" used by some sources.
+    # Tolerate a leading "v" used by some sources (both directions).
     if identity.version_name and f"v{identity.version_name}" in names:
         return True
+    if identity.version_name and identity.version_name.lower().startswith("v"):
+        if identity.version_name[1:] in names:
+            return True
     return False
 
 
@@ -431,13 +448,21 @@ def verify_artifact(
         )
     if identity.version_code is None:
         warnings.append("versionCode could not be read from the artifact")
+    if identity.read_from == "manifest.json":
+        warnings.append(
+            "identity was read from the bundle manifest.json because the base APK manifest "
+            "could not be parsed; the base APK remains the source of truth (SPEC §2.2)"
+        )
 
     cert_ok: bool | None = None
     if pinned_cert_sha256:
         pinned = normalize_fingerprint(pinned_cert_sha256)
         if not identity.cert_sha256:
-            warnings.append(
-                "signer certificate could not be read; certificate pin not verified"
+            # A pinned certificate that cannot be read is not a warning: the
+            # artifact is unverified and must not be patched (SPEC §2.2).
+            errors.append(
+                "signer certificate could not be read (apksigner/androguard unavailable); "
+                "the pinned certificate could not be verified"
             )
         else:
             cert_ok = normalize_fingerprint(identity.cert_sha256) == pinned
@@ -522,15 +547,12 @@ def extract_json_object(text: str) -> dict | None:
 
 
 def _newest_artifact(directory: Path, before: set[str]) -> Path | None:
+    """Only files created by *this* invocation (never a stale previous download)."""
     candidates = [
         item
         for item in directory.iterdir()
         if item.is_file() and item.name not in before and item.suffix.lower() in CONTAINER_EXTENSIONS
     ]
-    if not candidates:
-        candidates = [
-            item for item in directory.iterdir() if item.is_file() and item.suffix.lower() in CONTAINER_EXTENSIONS
-        ]
     if not candidates:
         return None
     return max(candidates, key=lambda item: item.stat().st_mtime)
@@ -547,6 +569,12 @@ class AcquisitionRequest:
     supported_version_codes: Sequence[int] | None = None
     force_latest: bool = False
     require_supported: bool = False
+    # ``apk`` | ``apkm`` | ``xapk`` | ``apks`` (SPEC §4 ``app.required_input_type``).
+    # When a split bundle is required, justapk keeps retrying sources until it
+    # finds one that serves ``.xapk``/``.apkm``/``.apks``.
+    required_input_type: str | None = None
+    # Strict mode turns "single .apk for a split-bundle app" into a failure.
+    strict_split: bool = False
     env: Mapping[str, str] | None = None
     timeout: float = 3600.0
     log_path: Path | None = None
@@ -604,6 +632,17 @@ def _finalize(
         require_supported=request.require_supported,
         force_latest=request.force_latest,
     )
+    required = (request.required_input_type or "").strip().lower()
+    if required in SPLIT_BUNDLE_CONTAINERS and not is_split_bundle_container(report.identity.container):
+        message = (
+            f"required_input_type={required} but the acquired artifact is a single "
+            f".{report.identity.container or 'apk'}; the Morphe CLI cannot merge a split "
+            "APK from it. A .xapk/.apkm/.apks source (or manual upload) is preferable"
+        )
+        if request.strict_split:
+            report.errors.append(message)
+        else:
+            report.warnings.append(message)
     report.require_ok()
     return AcquisitionResult(
         path=path,
@@ -639,7 +678,27 @@ def build_justapk_download_args(
     return args
 
 
+@dataclass
+class _DownloadAttempt:
+    artifact: Path
+    payload: dict
+    command: list[str]
+    stdout: str
+
+    @property
+    def container(self) -> str:
+        return detect_container(self.artifact)
+
+
 class JustApkAdapter(AcquisitionAdapter):
+    """``justapk download`` with ``--no-convert`` and split-bundle retries.
+
+    SPEC §2.6: ``-v`` never selects a version, so it is never passed.  For apps
+    whose patches demand a split bundle (``apkFileType=APKM``), a single ``.apk``
+    is not enough for the Morphe CLI's internal merge; the adapter retries
+    sources known to serve ``.xapk``/``.apkm``/``.apks``.
+    """
+
     name = "justapk"
 
     def __init__(
@@ -647,18 +706,23 @@ class JustApkAdapter(AcquisitionAdapter):
         *,
         binary: str | None = None,
         timeout: float = 3600.0,
+        source_retry_order: Sequence[str] | None = None,
     ) -> None:
         self.binary = binary or resolve_justapk()
         self.timeout = timeout
+        self.source_retry_order = tuple(source_retry_order or SPLIT_BUNDLE_SOURCES)
 
-    async def acquire(self, request: AcquisitionRequest) -> AcquisitionResult:
-        output_dir = Path(request.output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        before = {item.name for item in output_dir.iterdir() if item.is_file()}
+    async def _download_once(
+        self,
+        request: AcquisitionRequest,
+        output_dir: Path,
+        before: set[str],
+        source: str | None,
+    ) -> _DownloadAttempt:
         args = build_justapk_download_args(
             request.package_name,
             output_dir,
-            source=request.source,
+            source=source,
             binary=self.binary,
         )
         process: ProcessResult = await run_process(
@@ -670,7 +734,8 @@ class JustApkAdapter(AcquisitionAdapter):
         if not process.ok:
             raise AcquisitionError(
                 "justapk download failed "
-                f"(exit={process.returncode}, timeout={process.timed_out}): {process.tail(1500)}"
+                f"(source={source or 'auto'}, exit={process.returncode}, "
+                f"timeout={process.timed_out}): {process.tail(1200)}"
             )
         payload = extract_json_object(process.stdout) or {}
         raw_path = payload.get("path")
@@ -680,15 +745,66 @@ class JustApkAdapter(AcquisitionAdapter):
             artifact = _newest_artifact(output_dir, before)
         if artifact is None:
             raise AcquisitionError(
-                f"justapk reported success but no artifact appeared in {output_dir}: {process.tail(800)}"
+                f"justapk reported success but no artifact appeared in {output_dir} "
+                f"(source={source or 'auto'}): {process.tail(800)}"
             )
-        expected_sha = payload.get("sha256") if isinstance(payload, dict) else None
+        return _DownloadAttempt(
+            artifact=artifact, payload=payload, command=args, stdout=process.stdout
+        )
+
+    async def acquire(self, request: AcquisitionRequest) -> AcquisitionResult:
+        output_dir = Path(request.output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        required = (request.required_input_type or "").strip().lower()
+        wants_split = required in SPLIT_BUNDLE_CONTAINERS
+
+        order: list[str | None] = [request.source] if request.source else [None]
+        if wants_split:
+            order.extend(source for source in self.source_retry_order if source != request.source)
+
+        attempts: list[_DownloadAttempt] = []
+        errors: list[str] = []
+        used_sources: set[str] = set()
+        for source in order:
+            if source and source in used_sources:
+                continue
+            before = {item.name for item in output_dir.iterdir() if item.is_file()}
+            try:
+                attempt = await self._download_once(request, output_dir, before, source)
+            except AcquisitionError as exc:
+                errors.append(str(exc))
+                continue
+            actual_source = str(attempt.payload.get("source") or source or "").strip().lower()
+            if actual_source:
+                used_sources.add(actual_source)
+            attempts.append(attempt)
+            if not wants_split or is_split_bundle_container(attempt.container):
+                break
+
+        chosen: _DownloadAttempt | None = None
+        if wants_split:
+            chosen = next(
+                (attempt for attempt in attempts if is_split_bundle_container(attempt.container)),
+                None,
+            )
+        if chosen is None and attempts:
+            chosen = attempts[0]
+        if chosen is None:
+            detail = "; ".join(errors) or "no artifact was produced"
+            raise AcquisitionError(
+                f"justapk could not download {request.package_name}: {detail}"
+            )
+
+        expected_sha = (
+            chosen.payload.get("sha256") if isinstance(chosen.payload, dict) else None
+        )
+        label = str(chosen.payload.get("source") or request.source or "auto")
         return _finalize(
-            path=artifact,
-            source=f"justapk:{payload.get('source') or request.source or 'auto'}",
+            path=chosen.artifact,
+            source=f"justapk:{label}",
             request=request,
-            command=args,
-            stdout=process.stdout,
+            command=chosen.command,
+            stdout=chosen.stdout,
             expected_sha256=normalize_fingerprint(expected_sha) or None,
         )
 

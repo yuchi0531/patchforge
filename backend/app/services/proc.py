@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import time
 from dataclasses import dataclass, field
@@ -30,6 +31,32 @@ TERM_GRACE_SECONDS = 5.0
 
 class ProcessError(RuntimeError):
     """Raised when the executable itself cannot be started."""
+
+
+_SENSITIVE_FLAG = re.compile(r"(?:pass(?:word)?|secret|token)$", re.I)
+
+
+def redact_argv(argv: Sequence[str]) -> list[str]:
+    """Mask secret values (keystore passwords) before logging/DB storage."""
+    redacted: list[str] = []
+    mask_next = False
+    for token in argv:
+        text = str(token)
+        if mask_next:
+            redacted.append("[REDACTED]")
+            mask_next = False
+            continue
+        flag_name = text.split("=", 1)[0]
+        if text.startswith("--") and _SENSITIVE_FLAG.search(flag_name):
+            if "=" in text:
+                flag, _value = text.split("=", 1)
+                redacted.append(f"{flag}=[REDACTED]")
+            else:
+                redacted.append(text)
+                mask_next = True
+            continue
+        redacted.append(text)
+    return redacted
 
 
 @dataclass
@@ -169,7 +196,9 @@ class ProcessRunner:
         if self.log_path is not None:
             log_handle = open(self.log_path, "ab", buffering=0)
             try:
-                log_handle.write(f"$ {' '.join(argv)}\n".encode("utf-8"))
+                log_handle.write(
+                    f"$ {' '.join(redact_argv(argv))}\n".encode("utf-8")
+                )
             except OSError:
                 log_handle = None
 
@@ -207,7 +236,7 @@ class ProcessRunner:
             self._signall(signal.SIGTERM)
 
         return ProcessResult(
-            cmd=argv,
+            cmd=redact_argv(argv),
             returncode=returncode,
             stdout="\n".join(stdout_chunks),
             stderr="\n".join(stderr_chunks),

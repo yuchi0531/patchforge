@@ -1,13 +1,14 @@
 /**
  * Typed API client for PatchForge.
  *
- * All requests go through `/api`. Every request carries
- * `X-Requested-With: XMLHttpRequest`; JSON bodies also carry
- * `Content-Type: application/json`.
+ * All requests go through `/api`. JSON bodies carry
+ * `Content-Type: application/json`; multipart uploads let the browser set it.
  */
 
 import type {
   AppItem,
+  BuildAccepted,
+  BuildCancelled,
   BuildDetail,
   BuildItem,
   BuildLogsPage,
@@ -16,15 +17,21 @@ import type {
   OptionsBundle,
   PatchCatalogItem,
   PatchOptionDefinition,
+  JustapkTestResult,
+  MessageResponse,
+  OriginalUploadResponse,
   PatchSource,
   ProfileItem,
   RepoStatus,
+  RepoUpdateAccepted,
+  ResolveVersionsResponse,
+  SchedulerRunAccepted,
   SchedulerStatus,
   SettingsData,
+  SourceRefreshResult,
 } from "@/lib/types"
 
 export const API_BASE = import.meta.env.VITE_API_BASE ?? "/api"
-export const CSRF_HEADER = "X-Requested-With"
 
 export class ApiError extends Error {
   readonly status: number
@@ -99,7 +106,6 @@ export async function request<T>(
   const method = options.method ?? "GET"
   const headers = new Headers()
   headers.set("Accept", "application/json")
-  headers.set(CSRF_HEADER, "XMLHttpRequest")
 
   let body: BodyInit | undefined
   if (options.formData) {
@@ -337,7 +343,7 @@ export const api = {
     update: (id: number, input: Record<string, unknown>) =>
       request<PatchSource>(`/sources/${id}`, { method: "PATCH", body: input }),
     refresh: (id: number) =>
-      request<PatchSource>(`/sources/${id}/refresh`, { method: "POST" }),
+      request<SourceRefreshResult>(`/sources/${id}/refresh`, { method: "POST" }),
   },
 
   apps: {
@@ -348,6 +354,10 @@ export const api = {
       request<AppItem>("/apps", { method: "POST", body: input }),
     update: (id: number, input: Record<string, unknown>) =>
       request<AppItem>(`/apps/${id}`, { method: "PATCH", body: input }),
+    resolveVersions: (id: number) =>
+      request<ResolveVersionsResponse>(`/apps/${id}/resolve-versions`, { method: "POST" }),
+    verifyCert: (id: number) =>
+      request<MessageResponse>(`/apps/${id}/verify-cert`, { method: "POST" }),
   },
 
   patches: {
@@ -378,15 +388,19 @@ export const api = {
     options: async (id: number, signal?: AbortSignal) =>
       normalizeOptions(await get<unknown>(`/profiles/${id}/options`, undefined, signal)),
     saveOptions: (id: number, bundles: OptionsBundle[]) =>
-      request<{ ok: boolean }>(`/profiles/${id}/options`, {
+      request<OptionsBundle[]>(`/profiles/${id}/options`, {
         method: "PUT",
         body: bundles,
       }),
+    resetOptions: async (id: number) =>
+      normalizeOptions(
+        await request<unknown>(`/profiles/${id}/options/reset`, { method: "POST" }),
+      ),
   },
 
   builds: {
     start: (input: { profile_id: number; force?: boolean }) =>
-      request<{ build_id: number }>("/builds", { method: "POST", body: input }),
+      request<BuildAccepted>("/builds", { method: "POST", body: input }),
     list: async (
       params: { limit?: number; status?: string; trigger?: string } = {},
       signal?: AbortSignal,
@@ -402,9 +416,9 @@ export const api = {
       signal?: AbortSignal,
     ) => get<BuildLogsPage>(`/builds/${id}/logs`, params, signal),
     retry: (id: number) =>
-      request<{ build_id: number }>(`/builds/${id}/retry`, { method: "POST" }),
+      request<BuildAccepted>(`/builds/${id}/retry`, { method: "POST" }),
     cancel: (id: number) =>
-      request<{ ok: boolean }>(`/builds/${id}/cancel`, { method: "POST" }),
+      request<BuildCancelled>(`/builds/${id}/cancel`, { method: "POST" }),
     artifactUrl: (id: number) => `${API_BASE}/builds/${id}/artifact`,
   },
 
@@ -414,7 +428,7 @@ export const api = {
       form.set("app_id", String(input.app_id))
       form.set("file", input.file)
       if (input.version_name) form.set("version_name", input.version_name)
-      return request<Record<string, unknown>>("/originals", {
+      return request<OriginalUploadResponse>("/originals", {
         method: "POST",
         formData: form,
       })
@@ -424,19 +438,13 @@ export const api = {
   repo: {
     status: (signal?: AbortSignal) => get<RepoStatus>("/repo/status", undefined, signal),
     update: () =>
-      request<{
-        accepted: boolean
-        status: string
-        service_available?: boolean
-        message?: string
-        detail?: string
-      }>("/repo/update", { method: "POST" }),
+      request<RepoUpdateAccepted>("/repo/update", { method: "POST" }),
   },
 
   scheduler: {
     status: (signal?: AbortSignal) =>
       get<SchedulerStatus>("/scheduler/status", undefined, signal),
-    run: () => request<{ ok: boolean }>("/scheduler/run", { method: "POST" }),
+    run: () => request<SchedulerRunAccepted>("/scheduler/run", { method: "POST" }),
   },
 
   settings: {
@@ -449,31 +457,8 @@ export const api = {
       })
       return normalizeSettings(raw)
     },
-    testJustapk: async () => {
-      const candidates = [
-        { path: "/settings/justapk-test", body: {} },
-        { path: "/settings/test-justapk", body: {} },
-      ]
-      for (const candidate of candidates) {
-        try {
-          return await request<Record<string, unknown>>(candidate.path, {
-            method: "POST",
-            body: candidate.body,
-          })
-        } catch (error) {
-          if (error instanceof ApiError && (error.status === 404 || error.status === 405)) continue
-          throw error
-        }
-      }
-      const settings = await api.settings.get()
-      return {
-        ok: settings.justapk_available !== false,
-        service: "acquisition",
-        available: settings.justapk_available !== false,
-        detail:
-          "バックエンドの acquisition サービス状態を確認しました。専用の justapk プローブ API は未公開です。",
-      }
-    },
+    testJustapk: () =>
+      request<JustapkTestResult>("/settings/justapk-test", { method: "POST" }),
   },
 }
 

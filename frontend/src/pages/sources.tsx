@@ -141,6 +141,11 @@ export function SourcesPage() {
     setSaving(true)
     try {
       const interval = Number(form.check_interval_minutes)
+      if (!Number.isFinite(interval) || interval < 5) {
+        toast.error("チェック間隔は 5 分以上で指定してください")
+        setSaving(false)
+        return
+      }
       if (editing) {
         await api.sources.update(editing.id, {
           name: form.name.trim() || editing.name || deriveSourceName(form.url),
@@ -204,8 +209,24 @@ export function SourcesPage() {
   async function refresh(source: PatchSource) {
     setBusyId(source.id)
     try {
-      await api.sources.refresh(source.id)
-      toast.success(`${source.name || "ソース"} を再取得しました`)
+      const result = await api.sources.refresh(source.id)
+      if (
+        result.service_available === false ||
+        result.status === "error" ||
+        result.status === "unavailable"
+      ) {
+        toast.warning(result.detail ?? result.message ?? "ソース更新サービスを利用できません")
+      } else {
+        const detail = [
+          result.version ? `v${result.version}` : null,
+          result.catalog_count !== null && result.catalog_count !== undefined
+            ? `${result.catalog_count} patches`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" / ")
+        toast.success(`${source.name || "ソース"} を再取得しました${detail ? ` (${detail})` : ""}`)
+      }
       await load()
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "接続テスト / リフレッシュに失敗しました")
@@ -452,7 +473,7 @@ export function SourcesPage() {
                 <Input
                   id="source-interval"
                   type="number"
-                  min={15}
+                  min={5}
                   value={form.check_interval_minutes}
                   onChange={(event) => setForm({ ...form, check_interval_minutes: event.target.value })}
                 />

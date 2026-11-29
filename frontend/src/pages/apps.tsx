@@ -78,6 +78,19 @@ const emptyForm: AppFormState = {
   auto_patch: true,
 }
 
+function acquisitionLabel(value: string): string {
+  switch (value) {
+    case "justapk":
+      return "justapk（自動取得 / APK・APKM・XAPK 対応）"
+    case "manual":
+      return "manual（手動アップロード / フォールバック）"
+    case "apkeep":
+      return "apkeep（任意の補助取得）"
+    default:
+      return value || "justapk（自動取得）"
+  }
+}
+
 export function AppsPage() {
   const [apps, setApps] = useState<AppItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -86,6 +99,8 @@ export function AppsPage() {
   const [editing, setEditing] = useState<AppItem | null>(null)
   const [form, setForm] = useState<AppFormState>(emptyForm)
   const [saving, setSaving] = useState(false)
+  const [resolving, setResolving] = useState(false)
+  const [pinning, setPinning] = useState(false)
   const [busyId, setBusyId] = useState<number | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [uploadAppId, setUploadAppId] = useState("")
@@ -94,14 +109,14 @@ export function AppsPage() {
   const [uploading, setUploading] = useState(false)
 
   async function load() {
-    const results = await Promise.allSettled([api.apps.list(), api.sources.list()])
-    if (results[0].status === "fulfilled") setApps(results[0].value)
-    if (results[0].status === "rejected") {
-      setError(results[0].reason instanceof Error ? results[0].reason.message : "アプリを読み込めませんでした")
-    } else {
+    try {
+      setApps(await api.apps.list())
       setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "アプリを読み込めませんでした")
+    } finally {
+      setLoading(false)
     }
-    setLoading(false)
   }
 
   useEffect(() => {
@@ -165,6 +180,52 @@ export function AppsPage() {
     }
   }
 
+  async function resolveVersions() {
+    if (!editing) {
+      toast.info("アプリを保存した後にバージョンを解決できます")
+      return
+    }
+    setResolving(true)
+    try {
+      const result = await api.apps.resolveVersions(editing.id)
+      const versions = result.versions.map((item) => item.version).filter(Boolean)
+      if (versions.length) {
+        setForm((current) => ({ ...current, supported_versions: versions.join("\n") }))
+      }
+      if (result.detail) {
+        toast.error(result.detail)
+      } else if (result.service_available) {
+        toast.success(`${versions.length} 件の対象バージョンを解決しました`)
+      } else {
+        toast.error("バージョン解決サービスを利用できません")
+      }
+      await load()
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "バージョンを解決できませんでした")
+    } finally {
+      setResolving(false)
+    }
+  }
+
+  async function pinCertificate() {
+    if (!editing) {
+      toast.info("アプリを保存した後に証明書を取得できます")
+      return
+    }
+    setPinning(true)
+    try {
+      const result = await api.apps.verifyCert(editing.id)
+      const refreshed = await api.apps.get(editing.id)
+      setForm((current) => ({ ...current, pinned_cert_sha256: refreshed.pinned_cert_sha256 ?? "" }))
+      toast.success(result.message ?? "証明書ピンを更新しました")
+      await load()
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "証明書ピンを取得できませんでした")
+    } finally {
+      setPinning(false)
+    }
+  }
+
   async function toggleApp(app: AppItem, patch: Record<string, unknown>) {
     setBusyId(app.id)
     try {
@@ -196,12 +257,15 @@ export function AppsPage() {
     }
     setUploading(true)
     try {
-      await api.originals.upload({
+      const result = await api.originals.upload({
         app_id: appId,
         file: uploadFile,
         version_name: uploadVersion.trim() || undefined,
       })
-      toast.success("元 APK をアップロードしました。マニフェスト検証後に利用できます。")
+      toast.success("元 APK / APKM をアップロードしました。マニフェスト検証後に利用できます。")
+      if (result.warnings?.length) {
+        toast.warning(result.warnings.join(" / "))
+      }
       setUploadOpen(false)
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "アップロードに失敗しました")
@@ -227,7 +291,7 @@ export function AppsPage() {
             </Button>
             <Button variant="outline" onClick={() => openUpload()}>
               <FileUpIcon />
-              APK をアップロード
+              APK / APKM をアップロード
             </Button>
             <Button onClick={openCreate}>
               <PlusIcon />
@@ -302,7 +366,15 @@ export function AppsPage() {
                         </div>
                       </TableCell>
                       <TableCell><Badge variant="secondary">{(app.required_input_type || "APK").toUpperCase()}</Badge></TableCell>
-                      <TableCell className="text-xs">{app.acquisition_source}</TableCell>
+                      <TableCell className="text-xs">
+                        {app.acquisition_source === "justapk"
+                          ? "justapk / 自動取得"
+                          : app.acquisition_source === "manual"
+                            ? "manual / 手動"
+                            : app.acquisition_source === "apkeep"
+                              ? "apkeep / 補助取得"
+                              : app.acquisition_source}
+                      </TableCell>
                       <TableCell className="max-w-[200px]">
                         {versions.length ? (
                           <div className="flex flex-wrap gap-1">
@@ -345,7 +417,7 @@ export function AppsPage() {
                       </TableCell>
                       <TableCell className="pr-4 text-right">
                         <div className="flex items-center justify-end gap-1">
-                          <Button variant="ghost" size="icon-sm" title="APK アップロード" onClick={() => openUpload(app)}>
+                          <Button variant="ghost" size="icon-sm" title="APK / APKM アップロード" onClick={() => openUpload(app)}>
                             <UploadIcon />
                           </Button>
                           <Button variant="ghost" size="icon-sm" title="編集" onClick={() => openEdit(app)}>
@@ -375,8 +447,13 @@ export function AppsPage() {
             <p className="mt-1">バージョン指定は取得に反映されないため、取得後に base APK のマニフェストで実バージョンを検証します。</p>
           </div>
           <div className="rounded-lg border bg-muted/20 p-3">
-            <p className="font-medium text-foreground">APKM / XAPK は手動が確実</p>
-            <p className="mt-1">Cloudflare 等で自動取得が失敗する場合は、APK / APKM をアップロードしてビルドに利用します。</p>
+            <p className="font-medium text-foreground">APKM 必須アプリも自動取得</p>
+            <p className="mt-1">
+              X / Instagram / Reddit などの APKM 必須アプリも、<code>justapk --no-convert</code> の
+              複数ソース自動フォールバックで <code>.xapk</code> / <code>.apkm</code> /{" "}
+              <code>.apks</code> 分割バンドルを自動取得し、パッチ CLI が自動マージします。
+              手動アップロードは任意のフォールバック手段です。
+            </p>
           </div>
           <div className="rounded-lg border bg-muted/20 p-3">
             <p className="font-medium text-foreground">証明書ピン</p>
@@ -418,7 +495,16 @@ export function AppsPage() {
             <div className="grid gap-4 sm:grid-cols-3">
               <div className="space-y-2">
                 <Label>入力形式</Label>
-                <Select value={form.required_input_type} onValueChange={(value) => setForm({ ...form, required_input_type: value ?? "" })}>
+                <Select
+                  value={form.required_input_type}
+                  onValueChange={(value) =>
+                    setForm((current) => ({
+                      ...current,
+                      required_input_type: value ?? current.required_input_type,
+                      acquisition_source: current.acquisition_source || "justapk",
+                    }))
+                  }
+                >
                   <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                   <SelectContent>
                     {["APK", "APKM", "XAPK", "APKS"].map((type) => (
@@ -429,12 +515,16 @@ export function AppsPage() {
               </div>
               <div className="space-y-2">
                 <Label>取得手段</Label>
-                <Select value={form.acquisition_source} onValueChange={(value) => setForm({ ...form, acquisition_source: value ?? "" })}>
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                <Select value={form.acquisition_source} onValueChange={(value) => setForm({ ...form, acquisition_source: value ?? "justapk" })}>
+                  <SelectTrigger className="w-full">
+                    <SelectValue>
+                      {(value) => acquisitionLabel(String(value ?? "justapk"))}
+                    </SelectValue>
+                  </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="justapk">justapk</SelectItem>
-                    <SelectItem value="manual">manual</SelectItem>
-                    <SelectItem value="apkeep">apkeep</SelectItem>
+                    <SelectItem value="justapk">justapk（自動取得 / APK・APKM・XAPK 対応）</SelectItem>
+                    <SelectItem value="manual">manual（手動アップロード / フォールバック）</SelectItem>
+                    <SelectItem value="apkeep">apkeep（任意の補助取得）</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -449,8 +539,25 @@ export function AppsPage() {
                 </Select>
               </div>
             </div>
+            <div className="rounded-lg border border-sky-500/20 bg-sky-500/8 px-3 py-2 text-xs leading-5 text-sky-800 dark:text-sky-200">
+              入力形式を <code>APKM</code> / <code>XAPK</code> / <code>APKS</code> に切り替えても、取得手段の既定は
+              <code className="mx-1">justapk</code>（自動取得）のままです。分割バンドルは自動でマージされ、
+              手動アップロードは取得失敗時のフォールバックとして利用できます。
+            </div>
             <div className="space-y-2">
-              <Label htmlFor="app-versions">対象バージョン</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="app-versions">対象バージョン</Label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!editing || resolving}
+                  onClick={() => void resolveVersions()}
+                >
+                  {resolving ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
+                  解決
+                </Button>
+              </div>
               <Textarea
                 id="app-versions"
                 rows={3}
@@ -461,7 +568,19 @@ export function AppsPage() {
               <p className="text-xs text-muted-foreground">改行またはカンマ区切り。list-versions -x の解決結果を上書きできます。</p>
             </div>
             <div className="space-y-2">
-              <Label htmlFor="app-cert">証明書 SHA-256 ピン</Label>
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="app-cert">証明書 SHA-256 ピン</Label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!editing || pinning}
+                  onClick={() => void pinCertificate()}
+                >
+                  {pinning ? <Loader2Icon className="animate-spin" /> : <ShieldCheckIcon />}
+                  最新 original から取得
+                </Button>
+              </div>
               <Input
                 id="app-cert"
                 className="font-mono"
@@ -496,7 +615,7 @@ export function AppsPage() {
           <DialogHeader>
             <DialogTitle>元 APK / APKM をアップロード</DialogTitle>
             <DialogDescription>
-              justapk で取得できない場合の保険経路です。アップロード後にマニフェストと証明書を検証します。
+              justapk の自動取得が失敗した場合の任意フォールバックです。アップロード後にマニフェストと証明書を検証します。
             </DialogDescription>
           </DialogHeader>
           <form className="space-y-4" onSubmit={uploadOriginal}>

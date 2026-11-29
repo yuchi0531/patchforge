@@ -10,7 +10,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Literal, Optional
+from typing import Any, Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -97,7 +97,7 @@ class BaseSchema(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
 
-# --------------------------------------------------------------------- auth
+# ------------------------------------------------------------------- common
 class MessageResponse(BaseSchema):
     ok: bool = True
     message: str | None = None
@@ -192,10 +192,9 @@ class PatchRead(BaseSchema):
     def from_row(cls, row: Any) -> "PatchRead":
         options = loads_list(row.options_json)
         versions = versions_from(row.compatible_versions)
-        targets: list[dict] = []
-        for option in options:
-            if isinstance(option, dict) and "targets" in option:
-                targets.extend(option.get("targets") or [])
+        # Only the version list is persisted (SPEC §4); expose it as targets for
+        # the UI without inventing per-version metadata we do not store.
+        targets: list[dict] = [{"version": version} for version in versions]
         return cls(
             name=row.patch_name,
             default=bool(row.default_enabled),
@@ -425,11 +424,6 @@ class OriginalApkRead(BaseSchema):
         )
 
 
-class OriginalUploadResult(BaseSchema):
-    original: OriginalApkRead
-    newly_created: bool = True
-
-
 class OriginalUploadResponse(OriginalApkRead):
     """Flat upload response: the stored original plus verification hints."""
 
@@ -540,15 +534,6 @@ class ProfileRead(BaseSchema):
         )
 
 
-class ProfileOptionsResponse(BaseSchema):
-    profile_id: int
-    options_path: str | None = None
-    initialized: bool = False
-    options: list[Any] = Field(default_factory=list)
-    detail: str | None = None
-
-
-# ------------------------------------------------------------------- builds
 class BuildCreate(BaseSchema):
     profile_id: int
     trigger: BuildTrigger = "manual"
@@ -584,6 +569,8 @@ class BuildRead(BaseSchema):
     profile_name: str | None = None
     upstream_version_name: str | None = None
     bundle_versions_json: dict[str, str] = Field(default_factory=dict)
+    step: str | None = None
+    progress: int | None = None
     artifact_count: int = 0
 
     @classmethod
@@ -801,13 +788,11 @@ __all__ = [
     "ResolveVersionsResponse",
     "AppRead",
     "OriginalApkRead",
-    "OriginalUploadResult",
     "OriginalUploadResponse",
     "ProfileBase",
     "ProfileCreate",
     "ProfileUpdate",
     "ProfileRead",
-    "ProfileOptionsResponse",
     "BuildCreate",
     "BuildAccepted",
     "BuildRead",

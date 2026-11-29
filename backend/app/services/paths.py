@@ -8,9 +8,11 @@ different part of the code base).
 
 from __future__ import annotations
 
+import functools
 import glob
 import os
 import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -18,6 +20,15 @@ from typing import Mapping
 DATA_DIR_ENV = "PATCHBAY_DATA_DIR"
 LEGACY_DATA_DIR_ENV = "MORPHE_SERVER_DATA_DIR"
 ALIAS_DATA_DIR_ENV = "MORPHE_DATA_DIR"
+def _env_first(*names: str) -> str | None:
+    """First non-empty environment value among aliases (PATCHBAY/PATCHFORGE/MORPHE)."""
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
 CLI_JAR_ENV = "PATCHBAY_MORPHE_CLI_JAR"
 FDROID_BIN_ENV = "PATCHBAY_FDROID_BIN"
 APKSIGNER_ENV = "PATCHBAY_APKSIGNER"
@@ -29,10 +40,11 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 def default_data_dir() -> Path:
     """Return the configured data directory (``<project>/data`` by default)."""
-    raw = (
-        os.environ.get(DATA_DIR_ENV)
-        or os.environ.get(ALIAS_DATA_DIR_ENV)
-        or os.environ.get(LEGACY_DATA_DIR_ENV)
+    raw = _env_first(
+        DATA_DIR_ENV,
+        "PATCHFORGE_DATA_DIR",
+        ALIAS_DATA_DIR_ENV,
+        LEGACY_DATA_DIR_ENV,
     )
     if raw:
         return Path(raw).expanduser()
@@ -131,6 +143,7 @@ def ensure_paths(paths: Paths | None = None) -> Paths:
 
 
 def _first_existing(*candidates: str) -> str | None:
+    interpreter_dir = Path(sys.executable).resolve().parent
     for candidate in candidates:
         if not candidate:
             continue
@@ -141,6 +154,10 @@ def _first_existing(*candidates: str) -> str | None:
         found = shutil.which(candidate)
         if found:
             return found
+        # Tools installed in the running venv are not necessarily on PATH.
+        sibling = interpreter_dir / candidate
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
     return None
 
 
@@ -151,7 +168,12 @@ def resolve_cli_jar(explicit: str | Path | None = None) -> Path:
         if not candidate.is_file():
             raise FileNotFoundError(f"Morphe CLI jar not found: {candidate}")
         return candidate
-    env_value = os.environ.get(CLI_JAR_ENV)
+    env_value = _env_first(
+        CLI_JAR_ENV,
+        "PATCHFORGE_MORPHE_CLI_JAR",
+        "PATCHFORGE_CLI_JAR",
+        "MORPHE_CLI_JAR",
+    )
     if env_value:
         candidate = Path(env_value).expanduser()
         if not candidate.is_file():
@@ -186,7 +208,7 @@ def resolve_cli_jar(explicit: str | Path | None = None) -> Path:
 
 def resolve_java(explicit: str | None = None) -> str:
     configured = getattr(core_settings(), "java_bin", None)
-    value = explicit or os.environ.get(JAVA_ENV) or configured or "java"
+    value = explicit or _env_first(JAVA_ENV, "PATCHFORGE_JAVA", "MORPHE_JAVA") or configured or "java"
     found = _first_existing(value)
     if not found:
         raise FileNotFoundError(
@@ -197,7 +219,12 @@ def resolve_java(explicit: str | None = None) -> str:
 
 def resolve_fdroid(explicit: str | None = None) -> str:
     configured = getattr(core_settings(), "fdroid_bin", None)
-    value = explicit or os.environ.get(FDROID_BIN_ENV) or configured or "fdroid"
+    value = (
+        explicit
+        or _env_first(FDROID_BIN_ENV, "PATCHFORGE_FDROID_BIN", "FDROID_BIN")
+        or configured
+        or "fdroid"
+    )
     found = _first_existing(value)
     if not found:
         raise FileNotFoundError(
@@ -209,7 +236,12 @@ def resolve_fdroid(explicit: str | None = None) -> str:
 
 def resolve_apksigner(explicit: str | None = None) -> str | None:
     configured = getattr(core_settings(), "apksigner_bin", None)
-    value = explicit or os.environ.get(APKSIGNER_ENV) or configured or "apksigner"
+    value = (
+        explicit
+        or _env_first(APKSIGNER_ENV, "PATCHFORGE_APKSIGNER", "APKSIGNER_BIN")
+        or configured
+        or "apksigner"
+    )
     found = _first_existing(value)
     if found:
         return found
@@ -227,7 +259,12 @@ def resolve_apksigner(explicit: str | None = None) -> str | None:
 
 def resolve_justapk(explicit: str | None = None) -> str:
     configured = getattr(core_settings(), "justapk_bin", None)
-    value = explicit or os.environ.get(JUSTAPK_BIN_ENV) or configured or "justapk"
+    value = (
+        explicit
+        or _env_first(JUSTAPK_BIN_ENV, "PATCHFORGE_JUSTAPK_BIN", "JUSTAPK_BIN")
+        or configured
+        or "justapk"
+    )
     found = _first_existing(value)
     if not found:
         raise FileNotFoundError(
@@ -237,8 +274,9 @@ def resolve_justapk(explicit: str | None = None) -> str:
     return found
 
 
+@functools.lru_cache(maxsize=1)
 def core_settings() -> object | None:
-    """``app.core.config.Settings`` if the API package is importable."""
+    """``app.core.config.Settings`` if the API package is importable (cached)."""
     try:
         from app.core.config import get_settings
 

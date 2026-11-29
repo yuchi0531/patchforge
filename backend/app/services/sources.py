@@ -35,6 +35,7 @@ from app.models.tables import App, PatchBundle, PatchCatalog, PatchSource
 from .paths import (
     Paths,
     cli_jar_from_settings,
+    core_settings,
     default_paths,
     env_from_settings,
     paths_from_settings,
@@ -130,7 +131,12 @@ def manifest_url_for(
     if not raw:
         raise SourceError("empty repo url")
 
-    default_branch = branch or os.environ.get("PATCHBAY_BUNDLE_BRANCH") or DEFAULT_BRANCH
+    default_branch = (
+        branch
+        or os.environ.get("PATCHBAY_BUNDLE_BRANCH")
+        or os.environ.get("PATCHFORGE_BUNDLE_BRANCH")
+        or DEFAULT_BRANCH
+    )
     normalized = normalize_repo_url(raw)
 
     if raw.endswith(".json"):
@@ -159,8 +165,12 @@ def manifest_url_for(
     ):
         match = pattern.match(normalized)
         if match:
-            owner_repo, url_branch = match.group(1), match.group(2)
-            return builder(f"{owner_repo}/{url_branch}", default_branch)
+            owner_repo = f"{match.group(1)}/{match.group(2)}"
+            remainder = normalized[match.end() :]
+            url_branch = None
+            if remainder.startswith("@"):
+                url_branch = remainder[1:].split("/")[0].split("?")[0] or None
+            return builder(owner_repo, url_branch or default_branch)
 
     if raw.startswith("http://") or raw.startswith("https://"):
         return normalized if normalized.endswith(".json") else normalized + "/patches-bundle.json"
@@ -360,11 +370,13 @@ def ensure_pinned_key(
 def _client(client: httpx.AsyncClient | None, timeout: float) -> tuple[httpx.AsyncClient, bool]:
     if client is not None:
         return client, False
+    verify_tls = getattr(core_settings(), "verify_tls", True)
     return (
         httpx.AsyncClient(
             follow_redirects=True,
             timeout=timeout,
             headers={"User-Agent": USER_AGENT, "Accept": "*/*"},
+            verify=bool(verify_tls),
         ),
         True,
     )
@@ -714,6 +726,19 @@ def _latest_bundle(session: Session, source_id: int) -> PatchBundle | None:
     return rows[0] if rows else None
 
 
+def _bundle_with_file(session: Session, source_id: int) -> PatchBundle | None:
+    """Newest cached bundle whose ``.mpp`` still exists on disk."""
+    rows = session.exec(
+        select(PatchBundle)
+        .where(PatchBundle.source_id == source_id)
+        .order_by(PatchBundle.id.desc())
+    ).all()
+    for bundle in rows:
+        if bundle.mpp_path and Path(bundle.mpp_path).is_file():
+            return bundle
+    return None
+
+
 async def refresh_source(
     session: Session,
     source: PatchSource,
@@ -818,26 +843,32 @@ async def refresh_source(
         session.add(bundle)
     result.bundle_id = int(bundle.id or 0)
     result.bundle_version = desired_version
+    # Persist the verified bundle first: a catalog fetch failure must not lose
+    # the downloaded .mpp or leave an uncommitted row for a later commit.
+    source.last_version = desired_version
+    source.last_checked_at = timestamp
+    session.add(source)
+    session.commit()
 
     # Catalog ---------------------------------------------------------
     list_url = patches_list_url_for(manifest_url)
     try:
         payload = await fetch_json(list_url, client=client)
         catalog_patches = parse_patches_list(payload)
+        if not catalog_patches:
+            raise SourceError("patches-list.json contains no patches")
         result.catalog = update_catalog(session, int(bundle.id or 0), catalog_patches)
+        session.commit()
     except (httpx.HTTPError, SourceError) as exc:
+        session.rollback()
         result.patches_list_error = f"failed to fetch {list_url}: {exc}"
         # An existing catalog stays valid; a brand new bundle without a
         # catalog would make the build unusable, so surface it loudly.
-        if int(getattr(bundle, "id", 0) or 0) and not session.exec(
+        if not session.exec(
             select(PatchCatalog).where(PatchCatalog.bundle_id == bundle.id)
         ).first():
             raise SourceError(result.patches_list_error) from exc
 
-    source.last_version = desired_version
-    source.last_checked_at = timestamp
-    session.add(source)
-    session.commit()
     return result.to_dict()
 
 
@@ -877,8 +908,8 @@ def enabled_bundles_for(
 
     bundles: list[EnabledBundles] = []
     for source in candidates:
-        bundle = _latest_bundle(session, int(source.id or 0))
-        if bundle is not None and bundle.mpp_path and Path(bundle.mpp_path).is_file():
+        bundle = _bundle_with_file(session, int(source.id or 0))
+        if bundle is not None:
             bundles.append(EnabledBundles(source=source, bundle=bundle))
     return bundles
 
@@ -971,6 +1002,9 @@ async def list_versions(
     if not jar.is_file():
         raise FileNotFoundError(f"Morphe CLI jar not found: {jar}")
     java_bin = resolve_java(java)
+    run_env = dict(env or {})
+    if "MORPHE_DATA_DIR" not in run_env:
+        run_env["MORPHE_DATA_DIR"] = str(paths_from_settings(None).morphe_data_dir)
     args = build_list_versions_args(
         cli_jar=jar,
         mpp_paths=mpp_paths,
@@ -978,7 +1012,9 @@ async def list_versions(
         include_experimental=include_experimental,
         java=java_bin,
     )
-    result: ProcessResult = await run_process(args, timeout=timeout, env=env, log_path=log_path)
+    result: ProcessResult = await run_process(
+        args, timeout=timeout, env=run_env, log_path=log_path
+    )
     if not result.ok:
         raise MorpheCliError(
             "list-versions failed "
@@ -1063,6 +1099,8 @@ async def resolve_app_supported_versions(
     if not bundles:
         raise SourceError("no enabled bundles to resolve versions from")
     jar = Path(cli_jar) if cli_jar else resolve_cli_jar()
+    if env is None:
+        env = env_from_settings(None)
     groups: list[list[SupportedVersion]] = []
     for bundle in bundles:
         groups.append(
@@ -1145,7 +1183,11 @@ def _options_target(profile: Any, paths: Paths) -> Path:
         candidate = Path(raw)
         if candidate.is_absolute():
             return candidate
-        return paths.profiles / candidate
+        # Stored relative paths are data-dir relative when they carry a
+        # directory; a bare filename lands in the standard per-profile dir.
+        if len(candidate.parts) > 1:
+            return paths.data / candidate
+        return paths.profiles / str(getattr(profile, "id", 0) or 0) / candidate.name
     return paths.profiles / str(getattr(profile, "id", 0) or 0) / "options.json"
 
 

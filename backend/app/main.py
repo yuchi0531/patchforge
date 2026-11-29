@@ -136,6 +136,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             time=datetime.now(timezone.utc),
         )
 
+    @app.api_route(
+        "/api/{full_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        include_in_schema=False,
+    )
+    def api_not_found(full_path: str):
+        """Unknown ``/api`` paths always answer 404 JSON (never the SPA shell)."""
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=404, detail="Not Found")
+
     mount_frontend(app, settings)
     app.state.settings = settings
     return app

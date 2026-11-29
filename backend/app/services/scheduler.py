@@ -26,7 +26,7 @@ from sqlmodel import Session, create_engine, select
 from app.models.tables import App, Build, PatchSource, Profile, Setting
 
 from . import sources as sources_service
-from .paths import Paths, default_paths, env_from_settings, paths_from_settings
+from .paths import Paths, core_settings, default_paths, env_from_settings, paths_from_settings
 from .patcher import file_sha256
 
 DEFAULT_INTERVAL_MINUTES = 360  # SPEC: 既定 6h
@@ -67,7 +67,10 @@ def set_setting(session: Session, key: str, value: Any, *, commit: bool = False)
 
 
 def scheduler_interval_minutes(session: Session, default: int = DEFAULT_INTERVAL_MINUTES) -> int:
-    value = get_setting(session, INTERVAL_SETTING, default)
+    value = get_setting(session, INTERVAL_SETTING, None)
+    if value is None:
+        configured = getattr(core_settings(), "scheduler_interval_minutes", None)
+        value = configured if configured is not None else default
     try:
         return max(5, int(value))
     except (TypeError, ValueError):
@@ -110,7 +113,34 @@ def resolve_options_path(profile: Profile, paths: Paths | None = None) -> Path |
     if candidate.is_absolute():
         return candidate
     base = paths or default_paths()
-    return base.profiles / candidate
+    if len(candidate.parts) > 1:
+        return base.data / candidate
+    return base.profiles / str(getattr(profile, "id", 0) or 0) / candidate.name
+
+
+def keystore_descriptor(paths: Paths | None = None) -> dict:
+    """Signing key identity for reproducibility/dedupe (SPEC §10).
+
+    Returns ``{}`` when the keystore is not configured yet, so an unconfigured
+    server does not build a fake fingerprint into every payload.
+    """
+    settings = core_settings()
+    base = paths or default_paths()
+    raw = (
+        getattr(settings, "keystore_path", None) if settings is not None else None
+    ) or (base.keys / "app.keystore")
+    candidate = Path(raw)
+    if not candidate.is_file():
+        return {}
+    try:
+        digest = file_sha256(candidate)
+    except OSError:
+        return {}
+    return {
+        "path": str(candidate),
+        "sha256": digest,
+        "alias": str(getattr(settings, "key_alias", "patchforge") if settings else "patchforge"),
+    }
 
 
 def compute_profile_hash(
@@ -127,8 +157,9 @@ def compute_profile_hash(
         "enabled_sources": sorted(enabled_source_ids(profile)),
         "options_sha256": options_sha256,
         "output_package_id": getattr(profile, "output_package_id", None),
-        "force": bool(getattr(profile, "force", False)),
-        "acknowledged_multi_source": bool(getattr(profile, "acknowledged_multi_source", False)),
+        # ``force`` / ``acknowledged_multi_source`` do not influence the build
+        # (SPEC §6: --force comes from the app's version_policy), so they are
+        # deliberately excluded to avoid pointless rebuilds.
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -139,6 +170,7 @@ def bundle_versions_payload(
     *,
     supported_versions: Sequence[str],
     profile_hash: str,
+    keystore: Mapping[str, object] | None = None,
 ) -> dict:
     bundle_entries = [
         {
@@ -153,13 +185,16 @@ def bundle_versions_payload(
     versions_fingerprint = hashlib.sha256(
         json.dumps(versions, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    return {
+    payload = {
         "bundles": bundle_entries,
         "supported_versions": versions,
         "supported_fingerprint": versions_fingerprint,
         "profile_hash": profile_hash,
         "computed_at": datetime.now(timezone.utc).isoformat(),
     }
+    if keystore:
+        payload["keystore"] = dict(keystore)
+    return payload
 
 
 def _load_build_fingerprint(build: Build) -> dict:
@@ -187,10 +222,13 @@ def _fingerprint_key(payload: Mapping[str, Any]) -> tuple:
             if isinstance(entry, dict)
         )
     )
+    keystore = payload.get("keystore") if isinstance(payload.get("keystore"), Mapping) else {}
     return (
         bundles,
         str(payload.get("supported_fingerprint") or ""),
         str(payload.get("profile_hash") or ""),
+        str((keystore or {}).get("sha256") or ""),
+        str((keystore or {}).get("alias") or ""),
     )
 
 
@@ -319,6 +357,8 @@ async def scan_once(
                     source = session.get(PatchSource, source_id)
                     if source is None:
                         continue
+                    if not getattr(source, "enabled", True):
+                        continue
                     if not force_refresh and not is_source_due(
                         source, now=started, default_interval_minutes=interval_minutes
                     ):
@@ -377,7 +417,10 @@ async def scan_once(
             options_sha = file_sha256(resolve_options_path(profile, resolved_paths)) if resolve_options_path(profile, resolved_paths) else None
             profile_hash = compute_profile_hash(profile, options_sha256=options_sha)
             fingerprint = bundle_versions_payload(
-                bundles, supported_versions=version_names, profile_hash=profile_hash
+                bundles,
+                supported_versions=version_names,
+                profile_hash=profile_hash,
+                keystore=keystore_descriptor(resolved_paths),
             )
             key = _fingerprint_key(fingerprint)
 

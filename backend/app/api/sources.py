@@ -12,7 +12,6 @@ one value; scheme-less input gets ``https://`` (SPEC §2.1).
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import APIRouter, Query
@@ -27,7 +26,7 @@ from app.models.schemas import (
     PatchSourceUpdate,
     SourceRefreshResult,
 )
-from app.models.tables import App, PatchBundle, PatchCatalog, PatchSource, utcnow
+from app.models.tables import PatchBundle, PatchCatalog, PatchSource, utcnow
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
 
@@ -37,10 +36,6 @@ GIT_HOSTS = {
     "codeberg.org": "codeberg",
 }
 ADD_SOURCE_HOSTS = {"patchforge.software", "morphe.software"}
-
-
-def _utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def default_manifest_url(kind: str, owner: str, repo: str) -> str | None:
@@ -266,25 +261,3 @@ def refresh_source(
         catalog_count=int(catalog_count) if isinstance(catalog_count, int) else None,
         message=payload.get("message"),
     )
-
-
-def sources_for_app(session: Session, app_row: App) -> list[PatchSource]:
-    """Enabled sources that actually have catalog entries for the app."""
-    packages = {app_row.package_name}
-    statement = (
-        select(PatchSource)
-        .join(PatchBundle, PatchBundle.source_id == PatchSource.id)  # type: ignore[arg-type]
-        .join(PatchCatalog, PatchCatalog.bundle_id == PatchBundle.id)  # type: ignore[arg-type]
-        .where(PatchCatalog.package_name.in_(packages))  # type: ignore[attr-defined]
-        .where(PatchSource.enabled == True)  # noqa: E712
-        .order_by(PatchSource.id)  # type: ignore[arg-type]
-    )
-    return list(session.exec(statement).all())
-
-
-def next_check_at(row: PatchSource) -> datetime | None:
-    if row.last_checked_at is None:
-        return None
-    from datetime import timedelta
-
-    return row.last_checked_at + timedelta(minutes=row.check_interval_minutes)

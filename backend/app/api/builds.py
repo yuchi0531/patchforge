@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 import os
 import signal
-from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Query, Response
@@ -66,6 +65,27 @@ def _find_profile(session: Session, profile_id: int) -> Profile:
     return row
 
 
+PROGRESS_BY_STATUS = {
+    "queued": 5,
+    "running": 40,
+    "fetching": 25,
+    "patching": 65,
+    "publishing": 85,
+    "published": 100,
+    "failed": 100,
+    "canceled": 100,
+}
+
+
+def _last_log_step(session: Session, build_id: int) -> str | None:
+    row = session.exec(
+        select(BuildLog)
+        .where(BuildLog.build_id == build_id)
+        .order_by(BuildLog.id.desc())  # type: ignore[arg-type]
+    ).first()
+    return row.step if row is not None else None
+
+
 def _build_read(session: Session, row: Build) -> BuildRead:
     extra: dict = {}
     profile = session.get(Profile, row.profile_id)
@@ -79,6 +99,8 @@ def _build_read(session: Session, row: Build) -> BuildRead:
         select(func.count(Artifact.id)).where(Artifact.build_id == row.id)
     ).one()
     extra["artifact_count"] = int(count)
+    extra["step"] = _last_log_step(session, row.id)
+    extra["progress"] = PROGRESS_BY_STATUS.get(row.status)
     return BuildRead.from_row(row, **extra)
 
 
@@ -387,7 +409,3 @@ def download_artifact(build_id: int, session: SessionDep) -> Response:
 @router.head("/{build_id}/artifact")
 def head_artifact(build_id: int, session: SessionDep) -> Response:
     return _artifact_response(session, build_id, head=True)
-
-
-def iso_now() -> str:
-    return datetime.now(timezone.utc).isoformat()

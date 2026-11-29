@@ -6,6 +6,7 @@ import {
   HammerIcon,
   Loader2Icon,
   PlusIcon,
+  RotateCcwIcon,
   SaveIcon,
   SearchIcon,
   SlidersHorizontalIcon,
@@ -126,6 +127,8 @@ export function PatchesPage() {
     force: false,
   })
   const [pendingMulti, setPendingMulti] = useState<PendingMultiSource | null>(null)
+  const [resetOpen, setResetOpen] = useState(false)
+  const [baseError, setBaseError] = useState<string | null>(null)
 
   async function loadBase() {
     const [appsResult, sourcesResult, profilesResult] = await Promise.allSettled([
@@ -140,6 +143,15 @@ export function PatchesPage() {
       if (!selectedProfileId && profilesResult.value.length) {
         setSelectedProfileId(profilesResult.value[0].id)
       }
+    }
+    const failures = [appsResult, sourcesResult, profilesResult].filter(
+      (result) => result.status === "rejected",
+    )
+    if (failures.length) {
+      const first = failures[0] as PromiseRejectedResult
+      setBaseError(first.reason instanceof Error ? first.reason.message : "プロファイル情報の一部を取得できませんでした")
+    } else {
+      setBaseError(null)
     }
     setLoading(false)
   }
@@ -454,6 +466,22 @@ export function PatchesPage() {
     }
   }
 
+  async function resetOptions() {
+    if (!profile) return
+    setSaving(true)
+    try {
+      const bundles = await api.profiles.resetOptions(profile.id)
+      setOptions(bundles)
+      setResetOpen(false)
+      toast.success("デフォルト選択を再生成し、新規バンドル分をマージしました")
+      await reloadCurrentProfile()
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "オプションを再生成できませんでした")
+    } finally {
+      setSaving(false)
+    }
+  }
+
   async function startBuild() {
     if (!profile) return
     setBuilding(true)
@@ -527,6 +555,12 @@ export function PatchesPage() {
           </>
         }
       />
+
+      {baseError ? (
+        <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+          {baseError}
+        </div>
+      ) : null}
 
       <Card>
         <CardContent className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
@@ -704,7 +738,14 @@ export function PatchesPage() {
                 {selectedSources.length === 0 ? (
                   <EmptyState icon={SlidersHorizontalIcon} title="ソースを選択してください" description="左のリストから使用するパッチソースを 1 つ以上選択します。" />
                 ) : (
-                  <Tabs value={activeSource} onValueChange={setActiveSource} className="gap-4">
+                  <Tabs
+                    value={activeSource}
+                    onValueChange={(value) => {
+                      setActiveSource(value ?? "")
+                      setCategory("all")
+                    }}
+                    className="gap-4"
+                  >
                     <TabsList className="mb-3 h-auto max-w-full flex-wrap justify-start">
                       {selectedSources.map((sourceId) => {
                         const source = sources.find((item) => item.id === sourceId)
@@ -798,12 +839,18 @@ export function PatchesPage() {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/20 px-4 py-3">
-            <div className="text-xs text-muted-foreground">
+            <div className="text-xs leading-5 text-muted-foreground">
               選択中の {selectedSources.length} ソース / {enabledCount} パッチが有効です。変更は「選択を保存」で options JSON に書き込みます。
+              <br />
+              バンドル更新時は次回ビルドで options-create が再実行され、新規パッチがデフォルト状態でマージされます。
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Button variant="outline" onClick={() => void reloadCurrentProfile()}>
                 変更を破棄
+              </Button>
+              <Button variant="outline" onClick={() => setResetOpen(true)} disabled={saving}>
+                <RotateCcwIcon />
+                デフォルト再生成
               </Button>
               <Button onClick={() => void saveOptions()} disabled={saving}>
                 {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
@@ -936,6 +983,28 @@ export function PatchesPage() {
             <AlertDialogAction onClick={() => void confirmMultiSource()} disabled={saving || createSaving}>
               {saving || createSaving ? <Loader2Icon className="animate-spin" /> : null}
               承認して続行
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={resetOpen} onOpenChange={setResetOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-sky-500/10 text-sky-600">
+              <RotateCcwIcon />
+            </AlertDialogMedia>
+            <AlertDialogTitle>デフォルト選択を再生成</AlertDialogTitle>
+            <AlertDialogDescription>
+              options-create を再実行し、新しいバンドルで追加されたパッチをデフォルト状態でマージします。
+              現在の変更は保存されていない場合、失われる可能性があります。続行しますか？
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>戻る</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void resetOptions()} disabled={saving}>
+              {saving ? <Loader2Icon className="animate-spin" /> : null}
+              再生成する
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

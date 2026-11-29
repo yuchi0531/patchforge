@@ -24,18 +24,3 @@ def not_found(what: str, ident: object) -> HTTPException:
 
 def conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=409, detail=detail)
-
-
-def bad_request(detail: str) -> HTTPException:
-    return HTTPException(status_code=400, detail=detail)
-
-
-def commit(session: Session) -> None:
-    session.commit()
-
-
-def refresh_row(session: Session, row):  # noqa: ANN001, ANN201
-    session.add(row)
-    session.commit()
-    session.refresh(row)
-    return row

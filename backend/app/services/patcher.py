@@ -32,8 +32,20 @@ from .proc import ProcessResult, run_process
 # ``--keystore-<storepass>`` / ``--keystore-entry-<keypass>`` in SPEC §6 map to
 # the CLI's [[PASS]] flags.  They are kept configurable because the exact flag
 # spelling follows the CLI build, but callers must never drop them silently.
-KEYSTORE_STOREPASS_FLAG = os.environ.get("PATCHBAY_KEYSTORE_STOREPASS_FLAG", "--keystore-storepass")
-KEYSTORE_KEYPASS_FLAG = os.environ.get("PATCHBAY_KEYSTORE_KEYPASS_FLAG", "--keystore-entry-keypass")
+def _env_first(*names: str) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None
+
+
+KEYSTORE_STOREPASS_FLAG = _env_first(
+    "PATCHBAY_KEYSTORE_STOREPASS_FLAG", "PATCHFORGE_KEYSTORE_STOREPASS_FLAG"
+) or "--keystore-storepass"
+KEYSTORE_KEYPASS_FLAG = _env_first(
+    "PATCHBAY_KEYSTORE_KEYPASS_FLAG", "PATCHFORGE_KEYSTORE_KEYPASS_FLAG"
+) or "--keystore-entry-keypass"
 
 # Flags that would bypass the options file or the fixed signing key.
 FORBIDDEN_PATCH_FLAGS = frozenset(
@@ -82,7 +94,11 @@ class KeystoreConfig:
         alias: str | None = None,
         keypass: str | None = None,
     ) -> "KeystoreConfig":
-        resolved_path = path or os.environ.get("PATCHBAY_KEYSTORE_PATH")
+        resolved_path = path or _env_first(
+            "PATCHBAY_KEYSTORE_PATH",
+            "PATCHFORGE_KEYSTORE_PATH",
+            "MORPHE_KEYSTORE_PATH",
+        )
         if resolved_path is None and paths is not None:
             candidate = paths.keys / "app.keystore"
             resolved_path = str(candidate) if candidate.is_file() else None
@@ -94,9 +110,23 @@ class KeystoreConfig:
         keystore_path = Path(resolved_path).expanduser()
         if not keystore_path.is_file():
             raise PatchError(f"signing keystore not found: {keystore_path}")
-        store = storepass or os.environ.get("PATCHBAY_KEYSTORE_STOREPASS")
-        key = keypass or os.environ.get("PATCHBAY_KEYSTORE_KEYPASS") or store
-        alias_value = alias or os.environ.get("PATCHBAY_KEYSTORE_ALIAS") or "patchbay"
+        store = storepass or _env_first(
+            "PATCHBAY_KEYSTORE_STOREPASS",
+            "PATCHFORGE_KEYSTORE_STOREPASS",
+            "MORPHE_KEYSTORE_STORE_PASSWORD",
+            "PATCHBAY_KEYSTORE_PASS",
+        )
+        key = keypass or _env_first(
+            "PATCHBAY_KEYSTORE_KEYPASS",
+            "PATCHFORGE_KEYSTORE_KEYPASS",
+            "MORPHE_KEYSTORE_KEY_PASSWORD",
+            "PATCHBAY_KEY_PASS",
+        ) or store
+        alias_value = (
+            alias
+            or _env_first("PATCHBAY_KEYSTORE_ALIAS", "PATCHFORGE_KEYSTORE_ALIAS")
+            or "patchforge"
+        )
         if not store:
             raise PatchError("keystore store [[PASS]] is not configured (PATCHBAY_KEYSTORE_STOREPASS)")
         if not key:
@@ -127,12 +157,16 @@ class KeystoreConfig:
             if callable(getter):
                 value = getter()
             text = str(value)
-            return text or os.environ.get(env_name)
+            return text or _env_first(
+                env_name,
+                env_name.replace("PATCHBAY_", "PATCHFORGE_"),
+                env_name.replace("PATCHBAY_KEYSTORE_", "MORPHE_KEYSTORE_"),
+            )
 
         store = secret("keystore_pass", "PATCHBAY_KEYSTORE_STOREPASS")
         key = secret("key_pass", "PATCHBAY_KEYSTORE_KEYPASS") or store
-        alias_value = getattr(settings, "key_alias", None) or os.environ.get(
-            "PATCHBAY_KEYSTORE_ALIAS"
+        alias_value = getattr(settings, "key_alias", None) or _env_first(
+            "PATCHBAY_KEYSTORE_ALIAS", "PATCHFORGE_KEYSTORE_ALIAS"
         ) or "server"
         if not store:
             raise PatchError(
@@ -192,6 +226,8 @@ def build_patch_args(
         raise PatchError(f"options file not found: {options_path}")
     if not Path(input_path).is_file():
         raise PatchError(f"input APK not found: {input_path}")
+    if not keystore.path.is_file():
+        raise PatchError(f"signing keystore not found: {keystore.path}")
 
     args: list[str] = [java, *jvm_args, "-jar", str(cli_jar), "patch"]
     for mpp in mpp_paths:
@@ -209,8 +245,8 @@ def build_patch_args(
             keystore.keypass,
         ]
     )
-    if scratch_dir is not None:
-        args.extend(["--temporary-files-path", str(scratch_dir)])
+    scratch = Path(scratch_dir) if scratch_dir is not None else Path(result_path).parent / "scratch"
+    args.extend(["--temporary-files-path", str(scratch)])
     if force:
         args.append("--force")
     args.extend(
@@ -273,6 +309,40 @@ def save_options(path: str | Path, payload: Sequence[dict]) -> Path:
     except OSError:
         pass
     return target
+
+
+def prune_options_bundles(bundles: Sequence[dict], mpp_paths: Sequence[str | Path]) -> list[dict]:
+    """Drop bundle entries whose ``meta.source`` is no longer an enabled ``-p``.
+
+    ``options-create`` only merges the bundles it is given; a bundle removed
+    from the profile must not linger in the options array.  When the CLI stores
+    a path style we cannot match, the list is left untouched.
+    """
+    resolved = set()
+    for path in mpp_paths:
+        try:
+            resolved.add(Path(path).resolve())
+        except OSError:
+            continue
+    matched: list[dict] = []
+    for bundle in bundles:
+        source = None
+        meta = bundle.get("meta") if isinstance(bundle, dict) else None
+        if isinstance(meta, dict):
+            source = meta.get("source")
+        if not source:
+            matched.append(bundle)
+            continue
+        try:
+            if Path(str(source)).resolve() in resolved:
+                matched.append(bundle)
+        except OSError:
+            matched.append(bundle)
+    # If nothing matched, the CLI used a different path representation: keep
+    # everything rather than silently deleting the user's selections.
+    if bundles and not matched:
+        return list(bundles)
+    return matched
 
 
 def file_sha256(path: str | Path) -> str | None:
@@ -359,6 +429,17 @@ class OptionsMergeResult:
         }
 
 
+def _restore_options_file(path: Path, previous_bytes: bytes | None) -> None:
+    """Do not leave a corrupted options.json after a failed merge."""
+    try:
+        if previous_bytes is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(previous_bytes)
+    except OSError:
+        pass
+
+
 async def merge_options(
     *,
     cli_jar: str | Path,
@@ -381,6 +462,7 @@ async def merge_options(
     target.parent.mkdir(parents=True, exist_ok=True)
     before = file_sha256(target)
     created = before is None
+    previous_bytes = target.read_bytes() if target.is_file() else None
 
     jar = Path(cli_jar)
     if not jar.is_file():
@@ -396,19 +478,42 @@ async def merge_options(
     run_env = dict(env or {})
     if morphe_data_dir is not None:
         run_env.setdefault("MORPHE_DATA_DIR", str(morphe_data_dir))
+    if "MORPHE_DATA_DIR" not in run_env:
+        from .paths import paths_from_settings
 
-    process = await run_process(args, timeout=timeout, env=run_env, log_path=log_path)
+        run_env["MORPHE_DATA_DIR"] = str(paths_from_settings(None).morphe_data_dir)
+
+    try:
+        process = await run_process(args, timeout=timeout, env=run_env, log_path=log_path)
+    except Exception:
+        _restore_options_file(target, previous_bytes)
+        raise
     if not process.ok:
+        _restore_options_file(target, previous_bytes)
         raise PatchError(
             "options-create failed "
             f"(exit={process.returncode}, timeout={process.timed_out}): {process.tail(1500)}"
         )
     if not target.is_file():
+        _restore_options_file(target, previous_bytes)
         raise PatchError(f"options-create did not write {target}: {process.tail(800)}")
 
-    options = OptionsFile.from_path(target)
+    try:
+        options = OptionsFile.from_path(target)
+    except Exception as exc:
+        _restore_options_file(target, previous_bytes)
+        raise PatchError(f"options-create wrote an unreadable options file: {exc}") from exc
     if not options.bundles:
+        _restore_options_file(target, previous_bytes)
         raise PatchError(f"options-create produced an empty bundle array: {target}")
+    pruned = prune_options_bundles(options.bundles, mpp_paths)
+    if len(pruned) != len(options.bundles):
+        save_options(target, pruned)
+        options = OptionsFile(bundles=pruned)
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
     after = file_sha256(target)
     return OptionsMergeResult(
         options_path=str(target),
@@ -612,11 +717,19 @@ class PatchRunner:
         output.parent.mkdir(parents=True, exist_ok=True)
         # A stale result.json from a previous attempt would mask a crash.
         Path(request.result_path).unlink(missing_ok=True)
-        if request.scratch_dir is not None:
-            Path(request.scratch_dir).mkdir(parents=True, exist_ok=True)
+        scratch = (
+            Path(request.scratch_dir)
+            if request.scratch_dir is not None
+            else output.parent / "scratch"
+        )
+        scratch.mkdir(parents=True, exist_ok=True)
         run_env = dict(request.env or {})
         if request.morphe_data_dir is not None:
             run_env.setdefault("MORPHE_DATA_DIR", str(request.morphe_data_dir))
+        if "MORPHE_DATA_DIR" not in run_env:
+            from .paths import paths_from_settings
+
+            run_env["MORPHE_DATA_DIR"] = str(paths_from_settings(None).morphe_data_dir)
         args = build_patch_args(
             cli_jar=request.cli_jar,
             mpp_paths=request.mpp_paths,

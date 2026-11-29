@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import importlib
 import json
+import sys
 import os
 import stat
 import zipfile
@@ -324,6 +325,21 @@ def test_build_patch_args_follows_spec(tmp_path: Path):
     assert args[-1] == str(apk)
     patcher.validate_patch_args(args)
 
+    no_scratch = patcher.build_patch_args(
+        cli_jar="/bin/morphe.jar",
+        mpp_paths=[mpp_a],
+        options_path=options,
+        input_path=apk,
+        output_path=tmp_path / "out2.apk",
+        result_path=tmp_path / "result2.json",
+        keystore=patcher.KeystoreConfig(
+            path=keystore, storepass="sp", alias="server", keypass="kp"
+        ),
+    )
+    assert "--temporary-files-path" in no_scratch
+    scratch_index = no_scratch.index("--temporary-files-path")
+    assert no_scratch[scratch_index + 1].endswith("scratch")
+
 
 def test_validate_patch_args_rejects_forbidden_flags():
     with pytest.raises(patcher.ArgumentRuleError):
@@ -355,10 +371,11 @@ def test_merge_options_invokes_options_create(tmp_path: Path, monkeypatch):
     mpp = _touch(tmp_path / "a.mpp")
     jar = _touch(tmp_path / "morphe.jar", "jar")
     target = tmp_path / "options.json"
-    captured: dict[str, list[str]] = {}
+    captured: dict[str, object] = {}
 
     async def fake_run(cmd, *, timeout=None, env=None, log_path=None, on_line=None, on_start=None):
         captured["cmd"] = list(cmd)
+        captured["env"] = dict(env or {})
         _touch(
             target,
             json.dumps(
@@ -383,6 +400,8 @@ def test_merge_options_invokes_options_create(tmp_path: Path, monkeypatch):
         )
     )
     assert captured["cmd"][3:5] == ["options-create", f"--patches={mpp}"]
+    assert all(flag not in captured["cmd"] for flag in ("-e", "-d", "-O", "--exclusive", "--ei", "--di"))
+    assert captured["env"]["MORPHE_DATA_DIR"].endswith("morphe-data")
     assert result.created is True
     assert result.patch_count == 2
     assert result.sources == [str(mpp)]
@@ -413,17 +432,17 @@ def test_parse_result_json_tolerates_shapes():
 def test_render_config_requires_repo_suffix_and_env_passwords(tmp_path: Path):
     with pytest.raises(publisher.PublisherError):
         publisher.render_config(
-            repo_url="https://patchbay.lan/fdroid",
-            repo_name="Patchbay",
+            repo_url="https://patchforge.lan/fdroid",
+            repo_name="PatchForge",
             keystore_path=tmp_path / "k.p12",
         )
     text = publisher.render_config(
-        repo_url="https://patchbay.lan/fdroid/repo",
-        repo_name="Patchbay",
+        repo_url="https://patchforge.lan/fdroid/repo",
+        repo_name="PatchForge",
         repo_description="LAN repo",
         keystore_path=tmp_path / "k.p12",
     )
-    assert "repo_url: https://patchbay.lan/fdroid/repo" in text
+    assert "repo_url: https://patchforge.lan/fdroid/repo" in text
     assert "keystorepass: '{env: PATCHBAY_REPO_KEYSTOREPASS}'" in text
     assert "keypass: '{env: PATCHBAY_REPO_KEYPASS}'" in text
 
@@ -431,8 +450,8 @@ def test_render_config_requires_repo_suffix_and_env_passwords(tmp_path: Path):
 def test_write_config_yml_is_private(tmp_path: Path):
     target = publisher.write_config_yml(
         tmp_path / "fdroid" / "config.yml",
-        repo_url="https://patchbay.lan/fdroid/repo",
-        repo_name="Patchbay",
+        repo_url="https://patchforge.lan/fdroid/repo",
+        repo_name="PatchForge",
         keystore_path=tmp_path / "keys" / "repo.p12",
     )
     assert target.is_file()
@@ -908,7 +927,11 @@ def test_pipeline_publishes_and_records_artifact(
         )
 
     async def fake_resolve_versions(session_arg, app_arg, bundles_arg, **kwargs):
-        return [sources.SupportedVersion("1.0.0", 1, False)]
+        versions = [sources.SupportedVersion("1.0.0", 1, False)]
+        sources.store_supported_versions(app_arg, versions)
+        session_arg.add(app_arg)
+        session_arg.commit()
+        return versions
 
     identity = acquisition.ApkIdentity(
         package_name=app.package_name,
@@ -971,7 +994,7 @@ def test_pipeline_publishes_and_records_artifact(
         lambda path, **kwargs: acquisition.SignerInfo(
             verified=True,
             cert_sha256="ef" * 32,
-            cert_dn="CN=Patchbay",
+            cert_dn="CN=PatchForge",
             detail="ok",
         ),
     )
@@ -1139,12 +1162,12 @@ def test_run_fdroid_update_bootstraps_config_and_create_key(tmp_path: Path, monk
     fdroid_dir = tmp_path / "fdroid"
     fdroid_dir.mkdir()
     stub = SimpleNamespace(
-        repo_url="https://patchbay.lan/repo",
-        repo_name="Patchbay",
+        repo_url="https://patchforge.lan/repo",
+        repo_name="PatchForge",
         repo_description="LAN repo",
         repo_keystore_path=tmp_path / "keys" / "repo.keystore",
         repo_key_alias="repo",
-        repo_key_dname="CN=Patchbay Repository",
+        repo_key_dname="CN=PatchForge Repository",
     )
     monkeypatch.setattr(publisher, "_load_core_settings", lambda: stub)
     monkeypatch.setattr(publisher, "check_apksigner", lambda *a, **k: "/bin/true")
@@ -1215,3 +1238,952 @@ def test_scheduler_status_exposes_last_run_at(session: Session):
     )
     status = scheduler.scheduler_status(session)
     assert status["last_run_at"] == "2026-11-29T00:00:05+00:00"
+
+
+# ---------------------------------------------------------------------------
+# Split-bundle (APKM/XAPK/APKS) acquisition
+# ---------------------------------------------------------------------------
+def _fake_verify_by_container(expected_package: str):
+    def fake_verify(path, *, expected_package, supported_versions=None, **kwargs):
+        container = acquisition.detect_container(path)
+        identity = acquisition.ApkIdentity(
+            package_name=expected_package,
+            version_code=1,
+            version_name="1.0.0",
+            cert_sha256=None,
+            container=container,
+            read_from="manifest.json",
+        )
+        return acquisition.VerificationReport(
+            identity=identity,
+            package_ok=True,
+            cert_ok=None,
+            supported=True,
+        )
+
+    return fake_verify
+
+
+def test_justapk_adapter_accepts_xapk_for_apkm_requirement(tmp_path: Path, monkeypatch):
+    bundle = make_xapk(
+        tmp_path / "com.example.app-1.0.0.xapk",
+        package="com.example.app",
+        version_code=1,
+        version_name="1.0.0",
+    )
+    calls: list[list[str]] = []
+
+    async def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return fake_result(
+            list(cmd),
+            stdout=json.dumps(
+                {"path": str(bundle), "sha256": acquisition.sha256_file(bundle), "source": "apkpure"}
+            ),
+        )
+
+    monkeypatch.setattr(acquisition, "run_process", fake_run)
+    monkeypatch.setattr(
+        acquisition, "verify_artifact", _fake_verify_by_container("com.example.app")
+    )
+    adapter = acquisition.JustApkAdapter(binary="justapk")
+    request = acquisition.AcquisitionRequest(
+        package_name="com.example.app",
+        output_dir=tmp_path / "originals",
+        required_input_type="apkm",
+    )
+    result = run(adapter.acquire(request))
+    assert result.container == "xapk"
+    assert result.source == "justapk:apkpure"
+    assert len(calls) == 1  # split bundle on the first try: no retries
+    assert not any("required_input_type" in w for w in result.verification.warnings)
+
+
+def test_justapk_adapter_retries_sources_until_split_bundle(tmp_path: Path, monkeypatch):
+    single = tmp_path / "single.apk"
+    single.write_bytes(b"single-apk")
+    bundle = make_xapk(
+        tmp_path / "bundle.xapk",
+        package="com.example.app",
+        version_code=1,
+        version_name="1.0.0",
+    )
+    calls: list[list[str]] = []
+
+    async def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        source = cmd[cmd.index("-s") + 1] if "-s" in cmd else "apk20"
+        chosen = bundle if source == "apkpure" else single
+        return fake_result(
+            list(cmd),
+            stdout=json.dumps(
+                {"path": str(chosen), "sha256": acquisition.sha256_file(chosen), "source": source}
+            ),
+        )
+
+    monkeypatch.setattr(acquisition, "run_process", fake_run)
+    monkeypatch.setattr(
+        acquisition, "verify_artifact", _fake_verify_by_container("com.example.app")
+    )
+    adapter = acquisition.JustApkAdapter(binary="justapk")
+    request = acquisition.AcquisitionRequest(
+        package_name="com.example.app",
+        output_dir=tmp_path / "originals",
+        required_input_type="xapk",
+    )
+    result = run(adapter.acquire(request))
+    assert result.container == "xapk"
+    assert result.source == "justapk:apkpure"
+    first, second = calls[0], calls[1]
+    assert "-s" not in first  # plain --no-convert download first
+    assert "-s" in second and second[second.index("-s") + 1] == "apkpure"
+    assert all("--no-convert" in cmd for cmd in calls)
+    assert all("-v" not in cmd for cmd in calls)
+
+
+def test_justapk_adapter_warns_or_fails_when_only_single_apk(tmp_path: Path, monkeypatch):
+    single = tmp_path / "single.apk"
+    single.write_bytes(b"single-apk")
+
+    async def fake_run(cmd, **kwargs):
+        return fake_result(
+            list(cmd),
+            stdout=json.dumps(
+                {"path": str(single), "sha256": acquisition.sha256_file(single), "source": "apkpure"}
+            ),
+        )
+
+    monkeypatch.setattr(acquisition, "run_process", fake_run)
+    monkeypatch.setattr(
+        acquisition, "verify_artifact", _fake_verify_by_container("com.example.app")
+    )
+    adapter = acquisition.JustApkAdapter(
+        binary="justapk", source_retry_order=("apkpure", "apk20")
+    )
+
+    lenient = run(
+        adapter.acquire(
+            acquisition.AcquisitionRequest(
+                package_name="com.example.app",
+                output_dir=tmp_path / "originals",
+                required_input_type="apkm",
+            )
+        )
+    )
+    assert lenient.container == "apk"
+    assert any("required_input_type=apkm" in w for w in lenient.verification.warnings)
+
+    with pytest.raises(acquisition.VerificationError):
+        run(
+            adapter.acquire(
+                acquisition.AcquisitionRequest(
+                    package_name="com.example.app",
+                    output_dir=tmp_path / "originals",
+                    required_input_type="apkm",
+                    strict_split=True,
+                )
+            )
+        )
+
+
+def test_worker_acquire_falls_back_to_verified_original(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, _source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    app.supported_versions_json = json.dumps({"versions": ["1.0.0"]})
+    app.required_input_type = "apkm"
+    session.add(app)
+    session.commit()
+
+    build = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="queued",
+        bundle_versions_json="{}",
+    )
+    session.add(build)
+    session.commit()
+
+    fallback_file = make_xapk(
+        paths.originals / app.package_name / "manual-1.0.0.xapk",
+        package=app.package_name,
+        version_code=1,
+        version_name="1.0.0",
+    )
+    session.add(
+        OriginalApk(
+            app_id=int(app.id or 0),
+            version_code=1,
+            version_name="1.0.0",
+            path=str(fallback_file),
+            ext="xapk",
+            source="manual",
+            sha256=acquisition.sha256_file(fallback_file),
+            cert_sha256=None,
+            verified_at=datetime.now(timezone.utc),
+        )
+    )
+    session.commit()
+
+    class FailingAdapter:
+        async def acquire(self, request):
+            raise acquisition.AcquisitionError("all justapk sources failed")
+
+    monkeypatch.setattr(acquisition, "adapter_for", lambda *a, **k: FailingAdapter())
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+    build_dir = paths.build_dir(int(build.id or 0))
+    build_dir.mkdir(parents=True, exist_ok=True)
+    log_path = build_dir / "log.txt"
+
+    result = run(executor._acquire(session, build, app, build_dir, log_path))
+    assert result.path == fallback_file
+    assert result.container == "xapk"
+    assert result.identity.version_name == "1.0.0"
+
+    session.refresh(build)
+    assert build.upstream_version_code == 1
+    logs = session.exec(select(BuildLog).where(BuildLog.build_id == build.id)).all()
+    assert any("falling back to verified original" in row.message for row in logs)
+
+
+def test_worker_acquire_without_fallback_reports_failure(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, _source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    app.supported_versions_json = json.dumps({"versions": ["1.0.0"]})
+    session.add(app)
+    session.commit()
+    build = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="queued",
+        bundle_versions_json="{}",
+    )
+    session.add(build)
+    session.commit()
+
+    class FailingAdapter:
+        async def acquire(self, request):
+            raise acquisition.AcquisitionError("all justapk sources failed")
+
+    monkeypatch.setattr(acquisition, "adapter_for", lambda *a, **k: FailingAdapter())
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+    build_dir = paths.build_dir(int(build.id or 0))
+    build_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(worker_main.BuildFailure) as excinfo:
+        run(executor._acquire(session, build, app, build_dir, build_dir / "log.txt"))
+    assert "all justapk sources failed" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes (SPEC §2/§5/§6, secrets, env, dedupe)
+# ---------------------------------------------------------------------------
+def test_manifest_url_supports_branch_override():
+    assert sources.manifest_url_for("github.com/owner/repo@dev") == (
+        "https://raw.githubusercontent.com/owner/repo/dev/patches-bundle.json"
+    )
+    assert sources.manifest_url_for("gitlab.com/owner/repo@release") == (
+        "https://gitlab.com/owner/repo/-/raw/release/patches-bundle.json"
+    )
+    # Default branch is main for both stable and dev channels.
+    assert sources.manifest_url_for("github.com/owner/repo").endswith("/main/patches-bundle.json")
+
+
+def test_relative_options_path_resolution(paths: Paths):
+    nested = SimpleNamespace(id=7, options_path="profiles/7/options.json")
+    assert scheduler.resolve_options_path(nested, paths) == paths.data / "profiles/7/options.json"
+    bare = SimpleNamespace(id=7, options_path="options.json")
+    assert scheduler.resolve_options_path(bare, paths) == paths.profiles / "7" / "options.json"
+    absolute = SimpleNamespace(id=7, options_path=str(paths.profiles / "7" / "options.json"))
+    assert scheduler.resolve_options_path(absolute, paths) == paths.profiles / "7" / "options.json"
+
+
+def test_redact_argv_hides_keystore_passwords(tmp_path: Path):
+    from app.services import proc
+
+    argv = [
+        "java",
+        "-jar",
+        "morphe.jar",
+        "patch",
+        "--keystore",
+        "/data/keys/app.keystore",
+        "--keystore-storepass",
+        "store-secret",
+        "--keystore-entry-keypass",
+        "key-secret",
+        "--options-file",
+        "/data/profiles/1/options.json",
+    ]
+    redacted = proc.redact_argv(argv)
+    assert redacted[redacted.index("--keystore-storepass") + 1] == "[REDACTED]"
+    assert redacted[redacted.index("--keystore-entry-keypass") + 1] == "[REDACTED]"
+    assert "store-secret" not in redacted and "key-secret" not in redacted
+    assert redacted[redacted.index("--options-file") + 1].endswith("options.json")
+
+    log_path = tmp_path / "log.txt"
+
+    async def run_command():
+        return await proc.ProcessRunner(log_path=log_path).run(
+            [sys.executable, "-c", "print('ok')", "--keystore-storepass", "store-secret"]
+        )
+
+    result = run(run_command())
+    assert result.returncode == 0
+    assert "store-secret" not in log_path.read_text(encoding="utf-8")
+    assert "--keystore-storepass [REDACTED]" in log_path.read_text(encoding="utf-8")
+    assert "store-secret" not in " ".join(result.cmd)
+
+
+def test_force_patch_allowed_only_for_force_latest():
+    worker_main = importlib.import_module("app.worker.main")
+    assert worker_main.force_patch_allowed(SimpleNamespace(version_policy="force_latest")) is True
+    assert worker_main.force_patch_allowed(SimpleNamespace(version_policy="latest_supported")) is False
+    assert worker_main.force_patch_allowed(SimpleNamespace()) is False
+
+
+def test_worker_dedupe_includes_bundle_versions(session: Session, paths: Paths, tmp_path: Path):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    bundle_payload = {
+        "bundles": [
+            {
+                "source_id": int(source.id or 0),
+                "version": "2.4.0",
+                "sha256": "a" * 64,
+            }
+        ],
+        "supported_fingerprint": "f" * 64,
+        "profile_hash": "h" * 64,
+    }
+    session.add(
+        Build(
+            profile_id=int(profile.id or 0),
+            trigger="scheduled",
+            status="published",
+            upstream_version_code=1,
+            bundle_versions_json=json.dumps(bundle_payload),
+            finished_at=datetime.now(timezone.utc),
+        )
+    )
+    session.commit()
+
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+    input_path = tmp_path / "in.apk"
+    input_path.write_bytes(b"in")
+
+    identical = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="running",
+        upstream_version_code=1,
+        bundle_versions_json=json.dumps(bundle_payload),
+    )
+    session.add(identical)
+    session.commit()
+    with pytest.raises(worker_main._DedupeSkip):
+        run(executor._dedupe(session, identical, profile, input_path))
+    session.refresh(identical)
+    assert identical.status == "canceled"
+
+    changed_bundle = dict(bundle_payload)
+    changed_bundle["bundles"] = [
+        {"source_id": int(source.id or 0), "version": "2.5.0", "sha256": "b" * 64}
+    ]
+    rebuilt = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="running",
+        upstream_version_code=1,
+        bundle_versions_json=json.dumps(changed_bundle),
+    )
+    session.add(rebuilt)
+    session.commit()
+    run(executor._dedupe(session, rebuilt, profile, input_path))  # no skip
+    session.refresh(rebuilt)
+    assert rebuilt.status == "running"
+
+
+def test_scheduler_due_respects_interval(paths: Paths):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    factory = lambda: Session(engine, expire_on_commit=False)  # noqa: E731
+    worker_main = importlib.import_module("app.worker.main")
+
+    with factory() as session:
+        scheduler.set_setting(
+            session,
+            scheduler.LAST_SCAN_SETTING,
+            {
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            },
+            commit=True,
+        )
+    assert worker_main.scheduler_due(factory, paths=paths) is False
+
+    with factory() as session:
+        scheduler.set_setting(
+            session,
+            scheduler.LAST_SCAN_SETTING,
+            {
+                "started_at": (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat(),
+                "finished_at": (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat(),
+            },
+            commit=True,
+        )
+    assert worker_main.scheduler_due(factory, paths=paths) is True
+
+
+def test_publisher_requires_signer_and_removes_new_apk_on_failure(
+    tmp_path: Path, paths: Paths, monkeypatch
+):
+    repo = paths.repo
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "index-v1.json").write_text("{}", encoding="utf-8")
+    new = tmp_path / "out.apk"
+    new.write_bytes(b"new-apk")
+    target = repo / "com.example.patched_2.apk"
+
+    async def failing_update(*, fdroid_dir, create_metadata=False, **kwargs):
+        return publisher.FdroidUpdateResult(
+            returncode=1,
+            stdout="",
+            stderr="boom",
+            created_metadata=create_metadata,
+            index_generated=False,
+            fingerprint=None,
+        )
+
+    monkeypatch.setattr(publisher, "run_fdroid_update", failing_update)
+    base_request = dict(
+        app_name="Example",
+        output_package_name="com.example.patched",
+        output_version_code=2,
+        output_version_name="2.0.0",
+        signed_apk=new,
+        fdroid_dir=paths.fdroid,
+        summary="Example patched",
+    )
+
+    with pytest.raises(publisher.PublisherError):
+        run(publisher.publish_apk(publisher.PublishRequest(signer_sha256=None, **base_request), paths=paths))
+    assert not target.exists()
+
+    with pytest.raises(publisher.PublisherError):
+        run(
+            publisher.publish_apk(
+                publisher.PublishRequest(signer_sha256="ab" * 32, **base_request), paths=paths
+            )
+        )
+    # No previous artifact existed, so the failed build must not leave an APK
+    # or metadata behind for the next successful index run to pick up.
+    assert not target.exists()
+    assert not (paths.metadata / "com.example.patched.yml").exists()
+
+
+def test_publisher_metadata_is_rolled_back_on_failure(
+    tmp_path: Path, paths: Paths, monkeypatch
+):
+    repo = paths.repo
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "index-v1.json").write_text("{}", encoding="utf-8")
+    previous_apk = repo / "com.example.patched_1.apk"
+    previous_apk.write_bytes(b"old-apk")
+    metadata = paths.metadata / "com.example.patched.yml"
+    metadata.parent.mkdir(parents=True, exist_ok=True)
+    metadata.write_text("Summary: old\n", encoding="utf-8")
+    new = tmp_path / "out.apk"
+    new.write_bytes(b"new-apk")
+
+    async def failing_update(*, fdroid_dir, create_metadata=False, **kwargs):
+        return publisher.FdroidUpdateResult(
+            returncode=1,
+            stdout="",
+            stderr="boom",
+            created_metadata=create_metadata,
+            index_generated=False,
+            fingerprint=None,
+        )
+
+    monkeypatch.setattr(publisher, "run_fdroid_update", failing_update)
+    request = publisher.PublishRequest(
+        app_name="Example",
+        output_package_name="com.example.patched",
+        output_version_code=2,
+        output_version_name="2.0.0",
+        signed_apk=new,
+        signer_sha256="ab" * 32,
+        fdroid_dir=paths.fdroid,
+        summary="Example patched",
+    )
+    with pytest.raises(publisher.PublisherError):
+        run(publisher.publish_apk(request, paths=paths))
+    assert previous_apk.read_bytes() == b"old-apk"
+    assert metadata.read_text(encoding="utf-8") == "Summary: old\n"
+
+
+def test_refresh_source_keeps_bundle_when_catalog_fetch_fails(
+    session: Session, paths: Paths
+):
+    mpp_bytes = b"mpp-bytes"
+    manifest = {
+        "version": "2.4.0",
+        "download_url": "example.test/patches-2.4.0.mpp",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("patches-bundle.json"):
+            return httpx.Response(200, json=manifest)
+        if path.endswith("patches-2.4.0.mpp"):
+            return httpx.Response(200, content=mpp_bytes)
+        return httpx.Response(500, text="catalog unavailable")
+
+    source = PatchSource(
+        name="example",
+        kind="manifest",
+        manifest_url="https://example.test/patches-bundle.json",
+        enabled=True,
+    )
+    session.add(source)
+    session.commit()
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sources.refresh_source(session, source, paths=paths, client=client)
+
+    with pytest.raises(sources.SourceError):
+        run(refresh())
+
+    bundles = session.exec(select(PatchBundle)).all()
+    assert len(bundles) == 1
+    assert Path(bundles[0].mpp_path).is_file()
+    assert session.exec(
+        select(PatchCatalog).where(PatchCatalog.bundle_id == bundles[0].id)
+    ).all() == []
+
+
+def test_merge_options_restores_previous_file_on_failure(tmp_path: Path, monkeypatch):
+    options = tmp_path / "options.json"
+    options.write_text('[{"meta": {}, "patches": {}}]', encoding="utf-8")
+
+    async def failing_run(cmd, **kwargs):
+        raise OSError("javac crashed")
+
+    monkeypatch.setattr(patcher, "run_process", failing_run)
+    mpp = tmp_path / "a.mpp"
+    mpp.write_bytes(b"mpp")
+    jar = tmp_path / "morphe.jar"
+    jar.write_bytes(b"jar")
+    with pytest.raises(OSError):
+        run(
+            patcher.merge_options(
+                cli_jar=jar,
+                mpp_paths=[mpp],
+                options_path=options,
+                package_name="com.example.app",
+            )
+        )
+    assert json.loads(options.read_text(encoding="utf-8")) == [{"meta": {}, "patches": {}}]
+
+
+def test_worker_prefers_split_original_over_single_apk(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, _source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    app.supported_versions_json = json.dumps({"versions": ["1.0.0"]})
+    app.required_input_type = "apkm"
+    session.add(app)
+    session.commit()
+    build = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="queued",
+        bundle_versions_json="{}",
+    )
+    session.add(build)
+    session.commit()
+
+    single = make_xapk(
+        paths.originals / app.package_name / "single.apk",
+        package=app.package_name,
+        version_code=1,
+        version_name="1.0.0",
+    )
+    split = make_xapk(
+        paths.originals / app.package_name / "manual.xapk",
+        package=app.package_name,
+        version_code=1,
+        version_name="1.0.0",
+    )
+    session.add(
+        OriginalApk(
+            app_id=int(app.id or 0),
+            version_code=1,
+            version_name="1.0.0",
+            path=str(split),
+            ext="xapk",
+            source="manual",
+            sha256=acquisition.sha256_file(split),
+            cert_sha256=None,
+            verified_at=datetime.now(timezone.utc),
+        )
+    )
+    session.commit()
+
+    identity = acquisition.ApkIdentity(
+        package_name=app.package_name,
+        version_code=1,
+        version_name="1.0.0",
+        container="apk",
+    )
+    report = acquisition.VerificationReport(
+        identity=identity, package_ok=True, cert_ok=None, supported=True
+    )
+    single_result = acquisition.AcquisitionResult(
+        path=single,
+        source="justapk:apk20",
+        container="apk",
+        sha256=acquisition.sha256_file(single),
+        size=single.stat().st_size,
+        identity=identity,
+        verification=report,
+    )
+
+    class SingleApkAdapter:
+        async def acquire(self, request):
+            return single_result
+
+    monkeypatch.setattr(acquisition, "adapter_for", lambda *a, **k: SingleApkAdapter())
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+    build_dir = paths.build_dir(int(build.id or 0))
+    build_dir.mkdir(parents=True, exist_ok=True)
+    result = run(executor._acquire(session, build, app, build_dir, build_dir / "log.txt"))
+    assert result.path == split
+    assert result.container == "xapk"
+
+    logs = session.exec(select(BuildLog).where(BuildLog.build_id == build.id)).all()
+    assert any("falling back to verified original" in row.message for row in logs)
+
+
+def test_env_aliases_patchforge(monkeypatch, tmp_path: Path):
+    from app.services import paths as paths_module
+
+    for name in (
+        "PATCHBAY_DATA_DIR",
+        "PATCHFORGE_DATA_DIR",
+        "MORPHE_DATA_DIR",
+        "MORPHE_SERVER_DATA_DIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PATCHFORGE_DATA_DIR", str(tmp_path / "pf"))
+    assert paths_module.default_data_dir() == tmp_path / "pf"
+
+    monkeypatch.setenv("PATCHFORGE_JUSTAPK_BIN", "/bin/true")
+    assert Path(paths_module.resolve_justapk()).name == "true"
+
+
+def test_pinned_certificate_must_be_readable(tmp_path: Path):
+    apk = make_xapk(
+        tmp_path / "bundle.xapk", package="com.example.app", version_code=1, version_name="1.0.0"
+    )
+    report = acquisition.verify_artifact(
+        apk,
+        expected_package="com.example.app",
+        pinned_cert_sha256="ab" * 32,
+    )
+    assert not report.ok
+    assert any("pinned certificate could not be verified" in error for error in report.errors)
+
+
+def test_empty_catalog_is_rejected(session: Session, paths: Paths):
+    mpp_bytes = b"mpp-bytes"
+    manifest = {"version": "2.4.0", "download_url": "example.test/patches-2.4.0.mpp"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("patches-bundle.json"):
+            return httpx.Response(200, json=manifest)
+        if path.endswith("patches-2.4.0.mpp"):
+            return httpx.Response(200, content=mpp_bytes)
+        return httpx.Response(200, json={"version": "2.4.0", "patches": []})
+
+    source = PatchSource(
+        name="example",
+        kind="manifest",
+        manifest_url="https://example.test/patches-bundle.json",
+        enabled=True,
+    )
+    session.add(source)
+    session.commit()
+
+    async def refresh():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await sources.refresh_source(session, source, paths=paths, client=client)
+
+    with pytest.raises(sources.SourceError):
+        run(refresh())
+    assert session.exec(select(PatchCatalog)).all() == []
+
+
+def test_publish_success_cleans_backup_and_writes_metadata(tmp_path: Path, paths: Paths, monkeypatch):
+    repo = paths.repo
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "index-v1.json").write_text("{}", encoding="utf-8")
+    existing = repo / "com.example.patched_1.apk"
+    existing.write_bytes(b"old-apk")
+    new = tmp_path / "out.apk"
+    new.write_bytes(b"new-apk")
+
+    async def ok_update(*, fdroid_dir, create_metadata=False, **kwargs):
+        return publisher.FdroidUpdateResult(
+            returncode=0,
+            stdout="SHA-256: " + ":".join(["ab"] * 32),
+            stderr="",
+            created_metadata=create_metadata,
+            index_generated=True,
+            fingerprint="ab" * 32,
+        )
+
+    monkeypatch.setattr(publisher, "run_fdroid_update", ok_update)
+    request = publisher.PublishRequest(
+        app_name="Example",
+        output_package_name="com.example.patched",
+        output_version_code=2,
+        output_version_name="2.0.0",
+        signed_apk=new,
+        signer_sha256="cd" * 32,
+        categories="Internet",  # a plain string must not be iterated per character
+        fdroid_dir=paths.fdroid,
+        summary="Example patched",
+    )
+    result = run(publisher.publish_apk(request, paths=paths))
+    assert result.index_generated is True
+    assert result.fingerprint == "ab" * 32
+    assert (repo / "com.example.patched_2.apk").read_bytes() == b"new-apk"
+    metadata = (paths.metadata / "com.example.patched.yml").read_text(encoding="utf-8")
+    assert "Categories:\n- Internet" in metadata
+    assert "UpdateCheckMode: Static" in metadata
+    assert "AllowedAPKSigningKeys:\n- " + "cd" * 32 in metadata
+    assert not list((paths.fdroid / "backup").glob("*.bak"))
+
+
+def test_executor_stops_when_api_cancels_mid_pipeline(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    build = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="queued",
+        bundle_versions_json="{}",
+    )
+    session.add(build)
+    session.commit()
+    build_id = int(build.id or 0)
+
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+
+    async def fake_resolve(session_arg, build_arg, app_arg, profile_arg, log_path):
+        # Simulate POST /api/builds/{id}/cancel from another connection.
+        build_arg.status = "canceled"
+        session_arg.add(build_arg)
+        session_arg.commit()
+        return {"bundles": [], "mpp_paths": []}
+
+    monkeypatch.setattr(executor, "_resolve_bundles", fake_resolve)
+    assert run(executor.execute(build_id)) is False
+
+    session.expire_all()
+    stored = session.get(Build, build_id)
+    assert stored is not None
+    assert stored.status == "canceled"
+    assert stored.finished_at is not None
+
+    logs = session.exec(select(BuildLog).where(BuildLog.build_id == build_id)).all()
+    assert any(row.step == "cancel" for row in logs)
+    assert not any(row.level == "error" and row.step == "unknown" for row in logs)
+
+
+def test_failure_does_not_overwrite_canceled_status(
+    session: Session, paths: Paths, tmp_path: Path
+):
+    worker_main = importlib.import_module("app.worker.main")
+    app, profile, _source = _seed_app(session, paths, bundle_version="2.4.0", source_sha="a" * 64)
+    build = Build(
+        profile_id=int(profile.id or 0),
+        trigger="manual",
+        status="canceled",
+        finished_at=datetime.now(timezone.utc),
+        bundle_versions_json="{}",
+    )
+    session.add(build)
+    session.commit()
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: session,
+        worker_settings=worker_main.WorkerSettings(once=True, scheduler_enabled=False),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+    executor._fail(session, build, worker_main.BuildFailure("patch", "killed by cancel"))
+    session.refresh(build)
+    assert build.status == "canceled"
+    assert "killed by cancel" in (build.error or "") or any(
+        "killed by cancel" in row.message
+        for row in session.exec(select(BuildLog).where(BuildLog.build_id == build.id)).all()
+    )
+
+
+def test_merge_options_restores_when_cli_writes_invalid_json(tmp_path: Path, monkeypatch):
+    options = tmp_path / "options.json"
+    options.write_text('[{"meta": {}, "patches": {}}]', encoding="utf-8")
+    mpp = tmp_path / "a.mpp"
+    mpp.write_bytes(b"mpp")
+    jar = tmp_path / "morphe.jar"
+    jar.write_bytes(b"jar")
+
+    async def bad_run(cmd, **kwargs):
+        target_index = cmd.index("-o")
+        Path(cmd[target_index + 1]).write_text("not-json", encoding="utf-8")
+        return fake_result(list(cmd))
+
+    monkeypatch.setattr(patcher, "run_process", bad_run)
+    with pytest.raises(patcher.PatchError):
+        run(
+            patcher.merge_options(
+                cli_jar=jar,
+                mpp_paths=[mpp],
+                options_path=options,
+                package_name="com.example.app",
+            )
+        )
+    assert json.loads(options.read_text(encoding="utf-8")) == [{"meta": {}, "patches": {}}]
+
+
+def test_process_runner_timeout_and_cancel():
+    from app.services import proc
+
+    async def timed():
+        runner = proc.ProcessRunner(timeout=0.3)
+        return await runner.run([sys.executable, "-c", "import time; time.sleep(5)"])
+
+    result = run(timed())
+    assert result.timed_out is True
+    assert result.returncode != 0
+    assert result.duration_seconds < 5
+
+    async def cancelled():
+        runner = proc.ProcessRunner(timeout=10)
+        task = asyncio.create_task(
+            runner.run([sys.executable, "-c", "import time; time.sleep(5)"])
+        )
+        await asyncio.sleep(0.4)
+        assert runner.cancel() is True
+        return await task
+
+    result = run(cancelled())
+    assert result.cancelled is True
+
+
+def test_publish_restores_artifact_when_fdroid_run_raises(
+    tmp_path: Path, paths: Paths, monkeypatch
+):
+    repo = paths.repo
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "index-v1.json").write_text("{}", encoding="utf-8")
+    existing = repo / "com.example.patched_1.apk"
+    existing.write_bytes(b"old-apk")
+    new = tmp_path / "out.apk"
+    new.write_bytes(b"new-apk")
+
+    async def exploding_update(**kwargs):
+        raise RuntimeError("apksigner missing")
+
+    monkeypatch.setattr(publisher, "run_fdroid_update", exploding_update)
+    request = publisher.PublishRequest(
+        app_name="Example",
+        output_package_name="com.example.patched",
+        output_version_code=2,
+        output_version_name="2.0.0",
+        signed_apk=new,
+        signer_sha256="ab" * 32,
+        fdroid_dir=paths.fdroid,
+        summary="Example patched",
+    )
+    with pytest.raises(publisher.PublisherError) as excinfo:
+        run(publisher.publish_apk(request, paths=paths))
+    assert "apksigner missing" in str(excinfo.value)
+    assert existing.read_bytes() == b"old-apk"
+    assert not (repo / "com.example.patched_2.apk").exists()
+    assert not (paths.metadata / "com.example.patched.yml").exists()
+
+
+def test_executor_heartbeat_loop_writes_live_status(paths: Paths, tmp_path: Path):
+    worker_main = importlib.import_module("app.worker.main")
+    executor = worker_main.BuildExecutor(
+        paths=paths,
+        session_factory=lambda: None,
+        worker_settings=worker_main.WorkerSettings(
+            heartbeat_interval=1.0, once=True, scheduler_enabled=False
+        ),
+        cli_jar=tmp_path / "morphe.jar",
+    )
+
+    async def beat():
+        task = asyncio.create_task(executor._heartbeat_loop(123))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    run(beat())
+    payload = json.loads(paths.heartbeat_path.read_text(encoding="utf-8"))
+    assert payload["status"] == "working"
+    assert payload["current_build_id"] == 123
+
+
+def test_prune_options_bundles_drops_removed_sources(tmp_path: Path):
+    mpp_a = tmp_path / "a.mpp"
+    mpp_b = tmp_path / "b.mpp"
+    mpp_a.write_bytes(b"a")
+    mpp_b.write_bytes(b"b")
+    bundles = [
+        {"meta": {"source": str(mpp_a)}, "patches": {"A": {"enabled": True}}},
+        {"meta": {"source": str(mpp_b)}, "patches": {"B": {"enabled": True}}},
+    ]
+    pruned = patcher.prune_options_bundles(bundles, [mpp_a])
+    assert len(pruned) == 1
+    assert pruned[0]["meta"]["source"] == str(mpp_a)
+
+    # Unresolvable CLI path style: keep everything rather than deleting choices.
+    odd = [{"meta": {"source": "bundle-a.mpp"}, "patches": {}}]
+    assert patcher.prune_options_bundles(odd, [mpp_a]) == odd

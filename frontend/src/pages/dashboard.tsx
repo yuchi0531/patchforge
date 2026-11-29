@@ -52,10 +52,13 @@ import { toast } from "sonner"
 
 export function DashboardPage() {
   const [builds, setBuilds] = useState<BuildItem[]>([])
+  const [scheduledBuilds, setScheduledBuilds] = useState<BuildItem[]>([])
+  const [failedBuilds, setFailedBuilds] = useState<BuildItem[]>([])
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null)
   const [repo, setRepo] = useState<RepoStatus | null>(null)
   const [apps, setApps] = useState<AppItem[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [runningCheck, setRunningCheck] = useState(false)
 
@@ -63,16 +66,34 @@ export function DashboardPage() {
     if (showToast) setRefreshing(true)
     const results = await Promise.allSettled([
       api.builds.list({ limit: 40 }),
+      api.builds.list({ trigger: "scheduled", limit: 20 }),
+      api.builds.list({ status: "failed", limit: 100 }),
       api.scheduler.status(),
       api.repo.status(),
       api.apps.list(),
     ])
     if (results[0].status === "fulfilled") setBuilds(results[0].value)
-    if (results[1].status === "fulfilled") setScheduler(results[1].value)
-    if (results[2].status === "fulfilled") setRepo(results[2].value)
-    if (results[3].status === "fulfilled") setApps(results[3].value)
+    if (results[1].status === "fulfilled") {
+      setScheduledBuilds(results[1].value)
+    } else if (results[0].status === "fulfilled") {
+      setScheduledBuilds(results[0].value.filter((build) => build.trigger === "scheduled"))
+    }
+    if (results[2].status === "fulfilled") {
+      setFailedBuilds(results[2].value)
+    } else if (results[0].status === "fulfilled") {
+      setFailedBuilds(results[0].value.filter((build) => build.status === "failed"))
+    }
+    if (results[3].status === "fulfilled") setScheduler(results[3].value)
+    if (results[4].status === "fulfilled") setRepo(results[4].value)
+    if (results[5].status === "fulfilled") setApps(results[5].value)
 
     const failures = results.filter((result) => result.status === "rejected")
+    if (failures.length === results.length) {
+      const first = failures[0] as PromiseRejectedResult
+      setError(first.reason instanceof Error ? first.reason.message : "ダッシュボード情報を取得できませんでした")
+    } else {
+      setError(null)
+    }
     if (showToast && failures.length) {
       const first = failures[0] as PromiseRejectedResult
       toast.error(first.reason instanceof Error ? first.reason.message : "一部のデータを取得できませんでした")
@@ -98,8 +119,16 @@ export function DashboardPage() {
   async function runCheck() {
     setRunningCheck(true)
     try {
-      await api.scheduler.run()
-      toast.success("更新チェックをキューに投入しました")
+      const result = await api.scheduler.run()
+      if (
+        result.service_available === false ||
+        result.status === "error" ||
+        result.status === "unavailable"
+      ) {
+        toast.warning(result.message ?? result.detail ?? "スケジューラサービスを利用できません")
+      } else {
+        toast.success("更新チェックをキューに投入しました")
+      }
       await load()
     } catch (error) {
       toast.error(error instanceof ApiError ? error.message : "チェックを開始できませんでした")
@@ -109,8 +138,6 @@ export function DashboardPage() {
   }
 
   const latest = builds[0]
-  const failedBuilds = builds.filter((build) => build.status === "failed")
-  const scheduledBuilds = builds.filter((build) => build.trigger === "scheduled")
   const activeBuilds = builds.filter((build) =>
     ["queued", "running", "fetching", "patching", "publishing"].includes(build.status),
   )
@@ -142,6 +169,12 @@ export function DashboardPage() {
           </>
         }
       />
+
+      {error ? (
+        <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      ) : null}
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatCard

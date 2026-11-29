@@ -12,7 +12,6 @@ from pathlib import Path
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
-from sqlmodel import Session
 
 from app.api.deps import SessionDep, SettingsDep
 from app.core.bridge import as_dict, available, call, inventory, service_paths
@@ -67,7 +66,7 @@ def _index_mtime(repo_dir: Path) -> datetime | None:
                 latest = mtime
     if latest is None:
         return None
-    return datetime.fromtimestamp(latest).replace(microsecond=0)
+    return datetime.fromtimestamp(latest, tz=timezone.utc).replace(microsecond=0)
 
 
 def repo_tree_stats(repo_dir: Path) -> tuple[int, int]:

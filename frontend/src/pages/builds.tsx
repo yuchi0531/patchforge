@@ -87,6 +87,7 @@ function normalizeDetail(raw: unknown): BuildDetail {
 export function BuildsPage() {
   const [builds, setBuilds] = useState<BuildItem[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [statusFilter, setStatusFilter] = useState("all")
   const [triggerFilter, setTriggerFilter] = useState("all")
   const [selectedId, setSelectedId] = useState<number | null>(null)
@@ -102,10 +103,11 @@ export function BuildsPage() {
     try {
       const list = await api.builds.list({ limit: 100 })
       setBuilds(list)
-    } catch (error) {
-      if (showToast) {
-        toast.error(error instanceof ApiError ? error.message : "ビルド履歴を取得できませんでした")
-      }
+      setError(null)
+    } catch (err) {
+      const message = err instanceof ApiError ? err.message : "ビルド履歴を取得できませんでした"
+      setError(message)
+      if (showToast) toast.error(message)
     } finally {
       setLoading(false)
     }
@@ -235,6 +237,12 @@ export function BuildsPage() {
           </Button>
         }
       />
+
+      {error ? (
+        <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      ) : null}
 
       <div className="grid gap-3 sm:grid-cols-3">
         {[

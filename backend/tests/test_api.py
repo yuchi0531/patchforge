@@ -52,7 +52,7 @@ os.environ.update(
 )
 
 from fastapi.testclient import TestClient  # noqa: E402
-from sqlmodel import Session, SQLModel  # noqa: E402
+from sqlmodel import SQLModel  # noqa: E402
 
 from app import core  # noqa: E402,F401
 from app.core import bridge  # noqa: E402
@@ -60,16 +60,11 @@ from app.core.config import get_settings  # noqa: E402
 from app.core.db import get_engine, init_db, session_scope  # noqa: E402
 from app.core.security import chmod_private, is_private_mode  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models.schemas import dump_json  # noqa: E402
 from app.models.tables import (  # noqa: E402
-    App,
     Artifact,
-    Build,
     PatchBundle,
     PatchCatalog,
     PatchSource,
-    Profile,
-    Setting,
 )
 
 _REAL_BRIDGE_RESOLVE = bridge.resolve
@@ -580,6 +575,8 @@ def test_build_lifecycle(auth_client):
     assert body["trigger"] == "manual"
     assert body["profile_name"] == "default"
     assert body["package_name"] == "com.example.app"
+    assert body["step"] is None
+    assert body["progress"] == 5
     assert body["logs"] == [] and body["artifacts"] == []
 
     logs = auth_client.get(f"/api/builds/{build_id}/logs?offset=0")
@@ -1236,3 +1233,129 @@ def test_scheduler_run_success_uses_service_report(monkeypatch, auth_client):
     assert body["ok"] is True
     assert body["service_available"] is True
     assert body["status"] == "running"
+
+
+def test_auth_endpoints_are_removed(client):
+    for method, path in (
+        ("get", "/api/auth/me"),
+        ("post", "/api/auth/login"),
+        ("post", "/api/auth/logout"),
+    ):
+        response = getattr(client, method)(path)
+        assert response.status_code == 404, f"{method} {path} -> {response.status_code}"
+
+    openapi = client.get("/api/openapi.json").json()["paths"]
+    assert not any(path.startswith("/api/auth") for path in openapi)
+
+
+def test_repository_spa_route_is_separated_from_repo_tree(client):
+    # The UI route is ``/repository`` (React Router), served by the SPA fallback.
+    page = client.get("/repository")
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    nested = client.get("/repository/anything")
+    assert nested.status_code == 200
+    assert nested.headers["content-type"].startswith("text/html")
+
+    # The F-Droid tree never falls back to HTML, including near-miss prefixes.
+    for path in ("/repo", "/repo/", "/repo/nonexistent", "/repo/index-v1.json"):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert response.headers["content-type"].startswith("text/plain"), path
+
+
+def test_timestamps_roundtrip_timezone_aware():
+    from datetime import timezone
+
+    from sqlmodel import select
+
+    from app.models.tables import Build, BuildLog, PatchBundle, PatchSource
+
+    from app.models.tables import App, Profile
+
+    with session_scope() as session:
+        source = PatchSource(name="tz", kind="manifest", manifest_url="https://example.org/tz.json")
+        session.add(source)
+        session.flush()
+        session.add(PatchBundle(source_id=source.id, version="1.0.0"))
+        session.flush()
+        bundle = session.exec(select(PatchBundle)).first()
+        assert bundle.created_at.tzinfo is not None
+        assert bundle.created_at.utcoffset() == timezone.utc.utcoffset(None)
+
+        app_row = App(package_name="com.tz.app", display_name="TZ")
+        session.add(app_row)
+        session.flush()
+        profile = Profile(app_id=app_row.id, name="tz", enabled_sources_json="[]")
+        session.add(profile)
+        session.flush()
+        build = Build(profile_id=profile.id, status="queued")
+        session.add(build)
+        session.flush()
+        session.add(BuildLog(build_id=build.id, step="tz", level="info", message="aware check"))
+
+    with session_scope() as session:
+        entry = session.exec(select(BuildLog)).first()
+        assert entry.created_at.tzinfo is not None
+        assert entry.created_at.utcoffset() == timezone.utc.utcoffset(None)
+
+    # Build rows written by the API use the same aware default (no naive values).
+    with session_scope() as session:
+        build = session.exec(select(Build)).first()
+    assert build is None or build.started_at is None or build.started_at.tzinfo is not None
+
+
+def test_verify_cert_pins_latest_original(auth_client):
+    app_id = make_app(auth_client)
+    xapk = _xapk_bytes("com.example.app")
+    c = auth_client
+    upload = c.post(
+        "/api/originals",
+        data={"app_id": str(app_id)},
+        files={"file": ("v.xapk", xapk, "application/octet-stream")},
+    )
+    assert upload.status_code == 201
+    original_id = upload.json()["id"]
+
+    # Stored originals from a ZIP fallback have no certificate digest yet.
+    response = c.post(f"/api/apps/{app_id}/verify-cert")
+    assert response.status_code == 409
+
+    with session_scope() as session:
+        from sqlmodel import select
+
+        from app.models.tables import App, OriginalApk
+
+        original = session.exec(select(OriginalApk).where(OriginalApk.id == original_id)).first()
+        original.cert_sha256 = "e" * 64
+        session.add(original)
+        session.flush()
+        app_row = session.get(App, app_id)
+        app_row.pinned_cert_sha256 = None
+        session.add(app_row)
+
+    pinned = c.post(f"/api/apps/{app_id}/verify-cert")
+    assert pinned.status_code == 200
+    assert pinned.json()["ok"] is True
+    assert "e" * 64 in pinned.json()["message"]
+    assert c.get(f"/api/apps/{app_id}").json()["pinned_cert_sha256"] == "e" * 64
+
+
+def test_settings_schema_lists_editable_keys(auth_client):
+    schema = auth_client.get("/api/settings/schema")
+    assert schema.status_code == 200
+    body = schema.json()
+    assert "scheduler.interval_minutes" in body["editable"]
+    assert "repo.name" in body["editable"]
+    assert "auth_fields" not in body
+
+
+def test_patches_defaults_to_enabled_sources(auth_client):
+    enabled = seed_catalog(source_name="On")
+    disabled = seed_catalog(source_name="Off", enabled=False)
+    default = auth_client.get("/api/patches").json()["sources"]
+    assert [group["source_id"] for group in default] == [enabled["source_id"]]
+    included = auth_client.get(
+        f"/api/patches?include_disabled=true&source_id={disabled['source_id']}"
+    ).json()["sources"]
+    assert [group["source_id"] for group in included] == [disabled["source_id"]]

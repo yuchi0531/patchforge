@@ -22,7 +22,7 @@ EDITABLE_KEYS: tuple[str, ...] = (
     SCHEDULER_INTERVAL_MINUTES,
     DEFAULT_CHECK_INTERVAL_MINUTES,
 )
-"""Keys a PATCH /api/settings may write (auth keys go through the password flow)."""
+"""Keys a PATCH /api/settings may write (there are no credential keys)."""
 
 FLAT_ALIASES: dict[str, str] = {
     "repo_name": REPO_NAME,

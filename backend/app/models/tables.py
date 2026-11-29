@@ -178,7 +178,7 @@ class Artifact(SQLModel, table=True):
 
 # --------------------------------------------------------------------- setting
 class Setting(SQLModel, table=True):
-    """Key/value runtime overrides (repo identity, scheduler state, auth hash)."""
+    """Key/value runtime overrides (repo identity, scheduler state, intervals)."""
 
     __tablename__ = "setting"
 
