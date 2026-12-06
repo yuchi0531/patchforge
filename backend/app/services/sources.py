@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 import httpx
 from sqlmodel import Session, select
 
-from app.models.tables import App, PatchBundle, PatchCatalog, PatchSource
+from app.models.tables import App, PatchBundle, PatchCatalog, PatchSource, Profile
 
 from .paths import (
     Paths,
@@ -1362,6 +1362,8 @@ class SupportedVersion:
 
 _VERSION_TOKEN = re.compile(r"(?<![\w.])(\d+(?:\.\d+){1,}(?:[-.][0-9A-Za-z.+]+)*)")
 _PATCH_COUNT = re.compile(r"\(\s*(\d+)\s+patches?\s*\)", re.I)
+_LOG_PREFIXES = ("info:", "warn:", "error:", "debug:", "notice:")
+_ARCHIVE_SUFFIXES = (".mpp", ".apk", ".apks", ".xapk", ".jar")
 
 
 def parse_list_versions_output(text: str) -> list[SupportedVersion]:
@@ -1371,17 +1373,26 @@ def parse_list_versions_output(text: str) -> list[SupportedVersion]:
 
         21.47.483 (128 patches)
         21.46.522🧪 (127 patches)
+
+    Log lines (``INFO:``/``WARN:``/...) and path-like lines are ignored: a
+    bundle without the package makes the CLI warn with the ``.mpp`` path, whose
+    version-looking filename would otherwise pollute the list.
     """
     parsed: dict[str, SupportedVersion] = {}
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", "Usage", "Supported", "Version")):
             continue
+        if line.lower().startswith(_LOG_PREFIXES) or "/" in line:
+            continue
         match = _VERSION_TOKEN.search(line)
         if not match:
             continue
         version = match.group(1).rstrip(".")
-        if version.lower() in {"version", "versionname", "versioncode"}:
+        lowered = version.lower()
+        if lowered in {"version", "versionname", "versioncode"}:
+            continue
+        if "/" in version or lowered.endswith(_ARCHIVE_SUFFIXES):
             continue
         count_match = _PATCH_COUNT.search(line)
         patch_count = int(count_match.group(1)) if count_match else None
@@ -1531,18 +1542,24 @@ async def resolve_app_supported_versions(
     if env is None:
         env = env_from_settings(None)
     groups: list[list[SupportedVersion]] = []
+    errors: list[MorpheCliError] = []
     for bundle in bundles:
-        groups.append(
-            await list_versions(
-                cli_jar=jar,
-                mpp_paths=[bundle.mpp_path],
-                package_name=app.package_name,
-                include_experimental=include_experimental,
-                timeout=timeout,
-                env=env,
-                log_path=log_path,
+        try:
+            groups.append(
+                await list_versions(
+                    cli_jar=jar,
+                    mpp_paths=[bundle.mpp_path],
+                    package_name=app.package_name,
+                    include_experimental=include_experimental,
+                    timeout=timeout,
+                    env=env,
+                    log_path=log_path,
+                )
             )
-        )
+        except MorpheCliError as exc:  # a bundle without the package is not fatal
+            errors.append(exc)
+    if not groups:
+        raise errors[0] if errors else SourceError("no bundle produced any version")
     merged = union_versions(*groups)
     store_supported_versions(app, merged, resolved_at=now)
     session.add(app)
@@ -1572,6 +1589,23 @@ def profile_source_ids(profile: Any) -> list[int]:
     return ids
 
 
+def app_profile(session: Session, app_id: int) -> Profile | None:
+    """The app's "Default" profile, else its oldest profile."""
+    named = session.exec(
+        select(Profile)
+        .where(Profile.app_id == app_id)
+        .where(Profile.name == "Default")
+        .order_by(Profile.id)  # type: ignore[arg-type]
+    ).first()
+    if named is not None:
+        return named
+    return session.exec(
+        select(Profile)
+        .where(Profile.app_id == app_id)
+        .order_by(Profile.id)  # type: ignore[arg-type]
+    ).first()
+
+
 async def resolve_versions(
     session: Session,
     app_row: App,
@@ -1580,9 +1614,20 @@ async def resolve_versions(
     """``POST /api/apps/{id}/resolve-versions`` (SPEC §5 step 4).
 
     Runs ``list-versions --patches=<mpp> -f <pkg> -x`` for every enabled bundle
-    and returns JSON-ready dicts.
+    of the app's profile and returns JSON-ready dicts.
     """
-    bundles = enabled_bundles_for(session, None)
+    profile = app_profile(session, int(app_row.id or 0))
+    if profile is None:
+        # Legacy: apps created without a profile keep the all-enabled fallback.
+        bundles = enabled_bundles_for(session, None)
+    else:
+        ids = profile_source_ids(profile)
+        if not ids:
+            raise SourceError(
+                f"profile {getattr(profile, 'id', None)} has no enabled patch sources; "
+                "assign a patch source to the profile first"
+            )
+        bundles = enabled_bundles_for(session, ids)
     if not bundles:
         raise SourceError(
             "no downloaded patch bundle; refresh a patch source first"

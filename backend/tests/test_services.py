@@ -180,6 +180,36 @@ def test_parse_list_versions_output():
     assert versions[0].patch_count == 128
 
 
+def test_parse_list_versions_output_ignores_cli_log_lines():
+    text = "\n".join(
+        [
+            "INFO: Morphe data root: /opt/patchforge/bin/morphe-data (JAR-adjacent)",
+            "WARN: No compatible versions found in: /opt/patchforge/data/bundles/2/3.12.0-dev.9.mpp",
+            "1.16.40 [versionCodes: 11640] (3 patches)",
+        ]
+    )
+    versions = sources.parse_list_versions_output(text)
+    assert [version.version_name for version in versions] == ["1.16.40"]
+    assert versions[0].patch_count == 3
+
+    warn_only = sources.parse_list_versions_output(
+        "WARN: No compatible versions found in: /opt/patchforge/data/bundles/2/3.12.0-dev.9.mpp"
+    )
+    assert warn_only == []
+
+
+def test_parse_list_versions_output_rejects_archive_tokens():
+    text = "\n".join(
+        [
+            "2.4.0.mpp (3 patches)",
+            "3.12.0-dev.9.apk",
+            "1.16.40 (3 patches)",
+        ]
+    )
+    versions = sources.parse_list_versions_output(text)
+    assert [version.version_name for version in versions] == ["1.16.40"]
+
+
 def test_list_versions_args_use_patches_flag():
     args = sources.build_list_versions_args(
         cli_jar="/bin/morphe.jar",
@@ -1158,6 +1188,146 @@ def test_api_helpers_initialize_options_and_resolve_versions(
     assert versions[0]["version"] == "21.47.483"
     assert versions[0]["experimental"] is True
     assert versions[0]["patches"] == 128
+
+
+def test_resolve_versions_uses_profile_sources_only(
+    session: Session, paths: Paths, monkeypatch
+):
+    app, _profile, source_a = _seed_app(
+        session, paths, bundle_version="2.4.0", source_sha="a" * 64
+    )
+    source_b = PatchSource(
+        name="other-patches",
+        kind="github",
+        repo_url="github.com/other/patches",
+        channel="stable",
+        enabled=True,
+        check_interval_minutes=360,
+        last_version="3.3.0",
+        last_checked_at=datetime.now(timezone.utc),
+    )
+    session.add(source_b)
+    session.commit()
+    mpp_b = paths.bundles / str(source_b.id) / "bundle.mpp"
+    mpp_b.parent.mkdir(parents=True, exist_ok=True)
+    mpp_b.write_bytes(b"mpp")
+    session.add(
+        PatchBundle(
+            source_id=int(source_b.id or 0),
+            version="3.3.0",
+            mpp_path=str(mpp_b),
+            sha256="b" * 64,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    session.commit()
+
+    captured: dict[str, list] = {}
+
+    async def fake_resolve(session_arg, app_arg, bundles_arg, **kwargs):
+        captured["bundles"] = list(bundles_arg)
+        return [sources.SupportedVersion("2.4.0", 3, False)]
+
+    monkeypatch.setattr(sources, "resolve_app_supported_versions", fake_resolve)
+    versions = run(sources.resolve_versions(session, app, None))
+    assert [version["version"] for version in versions] == ["2.4.0"]
+    assert [int(item.source.id or 0) for item in captured["bundles"]] == [
+        int(source_a.id or 0)
+    ]
+
+
+def test_resolve_versions_rejects_profile_without_sources(
+    session: Session, paths: Paths, monkeypatch
+):
+    app, profile, _source = _seed_app(
+        session, paths, bundle_version="2.4.0", source_sha="a" * 64
+    )
+    profile.enabled_sources_json = "[]"
+    session.add(profile)
+    session.commit()
+
+    async def fake_resolve(session_arg, app_arg, bundles_arg, **kwargs):
+        raise AssertionError("resolve_app_supported_versions must not run")
+
+    monkeypatch.setattr(sources, "resolve_app_supported_versions", fake_resolve)
+    with pytest.raises(sources.SourceError, match="has no enabled patch sources"):
+        run(sources.resolve_versions(session, app, None))
+
+
+def test_resolve_app_supported_versions_tolerates_bundle_without_versions(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    app, _profile, source_a = _seed_app(
+        session, paths, bundle_version="dev-3.12.0-dev.9", source_sha="a" * 64
+    )
+    source_b = PatchSource(
+        name="heval-patches",
+        kind="github",
+        repo_url="github.com/heval99/Heval-Morphe-Patches",
+        channel="stable",
+        enabled=True,
+        check_interval_minutes=360,
+        last_version="3.3.0",
+        last_checked_at=datetime.now(timezone.utc),
+    )
+    session.add(source_b)
+    session.commit()
+    mpp_b = paths.bundles / str(source_b.id) / "bundle.mpp"
+    mpp_b.parent.mkdir(parents=True, exist_ok=True)
+    mpp_b.write_bytes(b"mpp")
+    session.add(
+        PatchBundle(
+            source_id=int(source_b.id or 0),
+            version="3.3.0",
+            mpp_path=str(mpp_b),
+            sha256="b" * 64,
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    session.commit()
+
+    bundles = sources.enabled_bundles_for(
+        session, [int(source_a.id or 0), int(source_b.id or 0)]
+    )
+    failing = str(paths.bundles / str(source_a.id) / "bundle.mpp")
+
+    async def fake_list_versions(*, mpp_paths, **kwargs):
+        if str(mpp_paths[0]) == failing:
+            raise sources.MorpheCliError("list-versions produced no versions")
+        return [sources.SupportedVersion("1.16.40", 3, False)]
+
+    monkeypatch.setattr(sources, "list_versions", fake_list_versions)
+    (tmp_path / "morphe.jar").write_bytes(b"jar")
+    merged = run(
+        sources.resolve_app_supported_versions(
+            session, app, bundles, cli_jar=tmp_path / "morphe.jar"
+        )
+    )
+    assert [version.version_name for version in merged] == ["1.16.40"]
+    assert sources.supported_version_names(app) == ["1.16.40"]
+    assert "1.16.40" in (app.supported_versions_json or "")
+
+
+def test_resolve_app_supported_versions_reraises_when_all_bundles_fail(
+    session: Session, paths: Paths, tmp_path: Path, monkeypatch
+):
+    app, _profile, source_a = _seed_app(
+        session, paths, bundle_version="2.4.0", source_sha="a" * 64
+    )
+    bundles = sources.enabled_bundles_for(session, [int(source_a.id or 0)])
+
+    async def fake_list_versions(*, mpp_paths, **kwargs):
+        raise sources.MorpheCliError("list-versions produced no versions")
+
+    monkeypatch.setattr(sources, "list_versions", fake_list_versions)
+    (tmp_path / "morphe.jar").write_bytes(b"jar")
+    with pytest.raises(sources.MorpheCliError, match="no versions"):
+        run(
+            sources.resolve_app_supported_versions(
+                session, app, bundles, cli_jar=tmp_path / "morphe.jar"
+            )
+        )
+    assert sources.supported_version_names(app) == []
 
 
 def test_inspect_file_reports_identity(tmp_path: Path):
